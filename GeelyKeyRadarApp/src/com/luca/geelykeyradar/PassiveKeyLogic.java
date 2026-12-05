@@ -693,13 +693,23 @@ final class PassiveKeyLogic {
         controlRetryAfterMs = nowMs + CONTROL_FAILURE_COOLDOWN_MS;
         if (action == Action.UNLOCK) {
             approachLatched = false;
+            // 没有可发送的官方按钮时，本次“已尝试解锁”不能永久锁死后续真实接近。
             lastUnlockAtMs = 0L;
             lastUnlockSentAtMs = 0L;
             resetRelockRecoveryConfirmation();
+            resetReturnConfirmation();
+            returnConfirmationRequired = false;
         } else {
             resetRelockRecoveryEvidence(true);
             resetLockDwell();
         }
+    }
+
+    /** 官方已连接但通知没有按钮时，记录明确的不可用结果。 */
+    synchronized void onControlUnavailable(Action action, String reason, long nowMs) {
+        if (pendingAction != action || action == Action.NONE) return;
+        lastControlFeedback = "UNAVAILABLE_" + action + "_" + (reason == null ? "" : reason);
+        onControlFailed(action, nowMs);
     }
 
     /** 真正离开并断连后结束旧会话，下一次官方连接仍可快速解锁；回程确认只约束未结束的连接会话。 */

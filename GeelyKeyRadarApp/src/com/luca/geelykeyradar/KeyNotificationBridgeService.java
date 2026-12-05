@@ -172,6 +172,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     private long lastSeenAtMs;
     private long lastParsedAtMs;
     private long lastNotificationLogAtMs;
+    private int lastParsedCandidateScore = Integer.MIN_VALUE;
+    private long lastParsedCandidatePostTime = Long.MIN_VALUE;
+    private String lastParsedCandidateKey = "";
     private long fastRescanUntilMs = 0L;
     private volatile boolean listenerConnected = false;
     private final Map<String, Context> pkgContextCache = new HashMap<>();
@@ -944,8 +947,39 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             lastPostedAtMs = SystemClock.elapsedRealtime();
             lastSeenAtMs = lastPostedAtMs;
             ensureRadarServiceRunning();
-            parseGeelyNotification(sbn);
+            int score = notificationScore(sbn);
+            boolean sameNotification = sbn.getKey() != null
+                    && sbn.getKey().equals(lastParsedCandidateKey);
+            if (sameNotification || NotificationCandidatePolicy.shouldReplace(
+                    score, sbn.getPostTime(),
+                    lastParsedCandidateScore, lastParsedCandidatePostTime)) {
+                parseSelectedNotification(sbn, score);
+            } else {
+                DiagnosticLog.detail("Notification", "CANDIDATE_IGNORED",
+                        "id=" + sbn.getId() + " score=" + score
+                                + " best_score=" + lastParsedCandidateScore);
+            }
         }
+    }
+
+    private int notificationScore(StatusBarNotification sbn) {
+        Notification n = sbn == null ? null : sbn.getNotification();
+        return NotificationCandidatePolicy.score(
+                sbn != null && !activeOfficialPackage.isEmpty()
+                        && activeOfficialPackage.equals(sbn.getPackageName()),
+                sbn != null && sbn.getId() == GEELY_DK_NOTIFY_ID,
+                hasAction(n, NotificationTextParser.ButtonRole.UNLOCK),
+                hasAction(n, NotificationTextParser.ButtonRole.LOCK),
+                n != null && (n.contentView != null || n.bigContentView != null),
+                n != null && (n.flags & Notification.FLAG_ONGOING_EVENT) != 0,
+                sbn == null ? 0L : sbn.getPostTime());
+    }
+
+    private void parseSelectedNotification(StatusBarNotification sbn, int score) {
+        lastParsedCandidateScore = score;
+        lastParsedCandidatePostTime = sbn.getPostTime();
+        lastParsedCandidateKey = sbn.getKey() == null ? "" : sbn.getKey();
+        parseGeelyNotification(sbn);
     }
 
     private void ensureRadarServiceRunning() {
@@ -1036,22 +1070,26 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         try {
             StatusBarNotification[] active = getActiveNotifications();
             if (active == null) return;
-            List<StatusBarNotification> matched = new ArrayList<>();
-            StatusBarNotification preferred = null;
+            StatusBarNotification best = null;
+            int bestScore = Integer.MIN_VALUE;
+            long bestPostTime = Long.MIN_VALUE;
             for (StatusBarNotification sbn : active) {
                 if (!isOfficialKeyNotification(sbn)) continue;
-                if (!activeOfficialPackage.isEmpty()
-                        && activeOfficialPackage.equals(sbn.getPackageName())) {
-                    preferred = sbn;
-                } else {
-                    matched.add(sbn);
+                Notification n = sbn.getNotification();
+                int score = notificationScore(sbn);
+                if (best == null || NotificationCandidatePolicy.shouldReplace(
+                        score, sbn.getPostTime(), bestScore, bestPostTime)) {
+                    best = sbn;
+                    bestScore = score;
+                    bestPostTime = sbn.getPostTime();
                 }
             }
-            if (preferred != null) matched.add(preferred);
-            boolean found = !matched.isEmpty();
-            for (StatusBarNotification sbn : matched) {
+            boolean found = best != null;
+            if (found) {
                 lastSeenAtMs = SystemClock.elapsedRealtime();
-                parseGeelyNotification(sbn);
+                parseSelectedNotification(best, bestScore);
+                DiagnosticLog.detail("Notification", "CANDIDATE_SELECTED",
+                        "id=" + best.getId() + " score=" + bestScore + " post_ms=" + best.getPostTime());
             }
             if (!found) {
                 notificationEpoch.removeCurrent();
@@ -1062,6 +1100,19 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             DiagnosticLog.bridgeError("Notification", "RESCAN_ERROR", t);
             Log.w(TAG, "scanExistingNotifications error: " + t.getMessage());
         }
+    }
+
+    /** 标准通知动作标题是否包含目标车控；供候选排序与解析共用。 */
+    static boolean hasAction(Notification notification, NotificationTextParser.ButtonRole target) {
+        if (notification == null || notification.actions == null || target == null
+                || target == NotificationTextParser.ButtonRole.NONE) return false;
+        for (Notification.Action action : notification.actions) {
+            if (action != null && action.title != null
+                    && NotificationTextParser.classifyButtonText(action.title.toString()) == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 清除失效的官方状态，通知主服务停止等待旧按钮。 */
@@ -1078,6 +1129,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         textConnectionHint = null;
         lastObservedLockHint = "";
         lastObservedLockHintAtMs = 0L;
+        lastParsedCandidateScore = Integer.MIN_VALUE;
+        lastParsedCandidatePostTime = Long.MIN_VALUE;
+        lastParsedCandidateKey = "";
         cachedUnlockPi = null;
         cachedLockPi = null;
         cachedUnlockView = null;
@@ -1122,7 +1176,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         if (isGroupSummary && notif.contentView == null && notif.bigContentView == null) {
             return;
         }
-        if (notif.contentView == null && notif.bigContentView == null) {
+        if (notif.contentView == null && notif.bigContentView == null
+                && (notif.actions == null || notif.actions.length == 0)) {
             return;
         }
 
@@ -1149,15 +1204,15 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
 
         final RemoteViews rv = notif.bigContentView != null ? notif.bigContentView : notif.contentView;
-        if (rv == null) {
+        if (rv == null && notif.actions == null) {
             diagnosticCounters.increment("notification_no_remoteviews");
             DiagnosticLog.event("Notification", "NO_REMOTEVIEWS", "post_ms=" + sbn.getPostTime());
             clearOfficialNotification();
             return;
         }
 
-        // 整份通知已在主线程串行校验，RemoteViews.apply 与按钮点击不会交叉更新。
-        inflateAndExtractFromRemoteViews(rv, sbn.getPackageName());
+        // 标准 Action 与 RemoteViews 可能同时存在；两路合并，避免只解析自定义视图时漏掉系统按钮。
+        inflateAndExtractFromRemoteViews(rv, sbn.getPackageName(), notif.actions);
     }
 
     private Context getOrCreateOfficialContext(String officialPkg) {
@@ -1183,7 +1238,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
      * 2. The inflated '解锁' (0x7f0a10cb) and '上锁' (0x7f0a10c7) button Views + their attached PendingIntents
      * 仅采用本轮可见状态，状态改变时通知主服务，不在这里自动执行车控。
      */
-    private void inflateAndExtractFromRemoteViews(RemoteViews rv, String officialPkg) {
+    private void inflateAndExtractFromRemoteViews(RemoteViews rv, String officialPkg,
+                                                  Notification.Action[] standardActions) {
         String pkg = officialPkg == null ? "" : officialPkg;
         OfficialNotifIds ids = resolveOfficialViewIdsFor(this, pkg);
         String previousDiag = lastButtonCaptureDiag;
@@ -1196,7 +1252,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         View parsedLockView = null;
 
         // Path 1: Official public RemoteViews.apply() inflation (Works on Android 14/15/16 without hidden API restrictions!)
-        try {
+        if (rv != null) try {
             Context inflateCtx = getOrCreateOfficialContext(pkg);
             FrameLayout container = new FrameLayout(inflateCtx);
             View root = null;
@@ -1253,8 +1309,27 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             Log.w(TAG, "RemoteViews.apply inflation warning: " + t.getMessage());
         }
 
+        // Path 1b: 标准 Notification.Action（部分官方版本把解锁/上锁放在这里，contentView 只剩正文）
+        if (standardActions != null) {
+            for (Notification.Action action : standardActions) {
+                if (action == null || action.title == null) continue;
+                String title = action.title.toString();
+                NotificationTextParser.ButtonRole role = NotificationTextParser.classifyButtonText(title);
+                PendingIntent pi = action.actionIntent;
+                if (pi == null) continue;
+                if (role == NotificationTextParser.ButtonRole.UNLOCK && parsedUnlockPi == null) {
+                    parsedUnlockPi = pi;
+                } else if (role == NotificationTextParser.ButtonRole.LOCK && parsedLockPi == null) {
+                    parsedLockPi = pi;
+                }
+            }
+            DiagnosticLog.detail("Notification", "STANDARD_ACTIONS",
+                    "count=" + standardActions.length + " unlock=" + (parsedUnlockPi != null)
+                            + " lock=" + (parsedLockPi != null));
+        }
+
         // Path 2: Also attempt mActions reflection as supplementary fallback for older Android versions
-        try {
+        if (rv != null) try {
             Field actionsField = RemoteViews.class.getDeclaredField("mActions");
             actionsField.setAccessible(true);
             ArrayList<?> actions = (ArrayList<?>) actionsField.get(rv);

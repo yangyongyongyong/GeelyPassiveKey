@@ -50,8 +50,10 @@ public final class LiveActivityTest {
         input.geelyConnected = true;
         input.gattConnected = true;
         input.pendingWaitReason = "WAIT_BUTTON";
-        check(LiveActivity.resolve(input).stage == LiveActivity.Stage.WAITING_UNLOCK_BUTTON,
-                "官方在线但按钮未就绪时显示等待解锁按钮");
+        LiveActivity.Result waitingButton = LiveActivity.resolve(input);
+        check(waitingButton.stage == LiveActivity.Stage.WAITING_UNLOCK_BUTTON
+                        && waitingButton.detail.contains("小组件备用"),
+                "官方在线但按钮未就绪时显示补扫与备用引导");
 
         input.dispatchAgeMs = 100L;
         input.dispatchAction = PassiveKeyLogic.Action.UNLOCK;

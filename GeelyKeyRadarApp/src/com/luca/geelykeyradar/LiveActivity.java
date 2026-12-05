@@ -203,7 +203,7 @@ final class LiveActivity {
             }
             if ("WAIT_BUTTON".equals(value.pendingWaitReason)) {
                 return result(Stage.WAITING_UNLOCK_BUTTON, "就绪", "银河已连接，正在等待解锁按钮",
-                        "官方通知已出现，正在等待可点击的解锁按钮", Tone.PROGRESS);
+                        "正在补扫官方通知；一直无按钮时可重开官方 App 通知或启用小组件备用", Tone.WARNING);
             }
             if ("WAIT_WIDGET_TOKEN".equals(value.pendingWaitReason)) {
                 return result(Stage.WAITING_WIDGET_TOKEN, "备用", "银河已连接，等待小组件 token",

@@ -2409,6 +2409,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return;
         }
         if (controlRoute(action, now) == WidgetTokenPolicy.Route.NONE) {
+            if (justReady && !KeyNotificationBridgeService.hasCurrentControlIntent(action)) {
+                DiagnosticLog.event("Control", "BUTTON_MISSING_RESCAN", "action=" + action
+                        + " " + KeyNotificationBridgeService.diagnosticSnapshot(now));
+                KeyNotificationBridgeService.requestFastRescan(this,
+                        KeyNotificationBridgeService.FAST_RESCAN_WINDOW_MS);
+            }
             recordPendingWait(pendingWaitReasonFor(action, now), now);
             return;
         }
@@ -2428,7 +2434,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (result == KeyNotificationBridgeService.ControlResult.NOT_SENT) {
             appendDiagnostic("车控 token 发送暂未成功 #" + sequence + " source=" + outcome.source
                     + " 尝试=" + pendingControl.getAttempts());
-            if (pendingControl.isAttemptsExhausted()) cancelPendingControl("车控 token 两次发送失败");
+            if (pendingControl.isAttemptsExhausted()) {
+                String reason = "NONE".equals(outcome.source)
+                        ? "官方通知没有可用按钮，请重开官方 App 通知或启用小组件备用"
+                        : "车控 token 两次发送失败";
+                cancelPendingControl(reason);
+            }
             return;
         }
         if (!pendingControl.complete(sequence)) return;
