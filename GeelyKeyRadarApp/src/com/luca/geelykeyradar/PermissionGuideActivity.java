@@ -459,17 +459,25 @@ public class PermissionGuideActivity extends Activity {
                     COLOR_GREEN_SOFT, COLOR_GREEN);
         }
         if (row != null && row.isWaiting()) {
+            NotificationKeepAliveGuide.Vendor vendor = NotificationKeepAliveGuide.detect(
+                    Build.MANUFACTURER, Build.BRAND);
             return infoCard("授权没有被撤销",
                     "系统设置里的允许记录仍在，只是 NotificationListenerService 尚未绑定。"
                             + "覆盖安装、强行停止或低内存回收后很常见。App 正在按退避间隔请求系统重绑，"
-                            + "通常会在几秒内自动恢复。",
+                            + "并在连续失败后安全重启监听组件。\n\n"
+                            + NotificationKeepAliveGuide.title(vendor) + "："
+                            + NotificationKeepAliveGuide.steps(vendor),
                     COLOR_AMBER_SOFT, COLOR_AMBER);
         }
         if (KeyNotificationBridgeService.isNotificationListenerEnabled(this)) {
+            NotificationKeepAliveGuide.Vendor vendor = NotificationKeepAliveGuide.detect(
+                    Build.MANUFACTURER, Build.BRAND);
             return infoCard("授权还在，监听未绑定",
                     "“已允许”只代表系统保留了授权记录，不代表当前进程已经收到通知。"
                             + "如果自动重试超过 10 秒仍未恢复，请在系统页把“吉利无感钥匙通知桥接”"
-                            + "关闭一次再打开；这不是重新授权，而是强制系统重新绑定服务。",
+                            + "关闭一次再打开；这不是重新授权，而是强制系统重新绑定服务。\n\n"
+                            + NotificationKeepAliveGuide.title(vendor) + "："
+                            + NotificationKeepAliveGuide.steps(vendor),
                     COLOR_RED_SOFT, COLOR_RED);
         }
         return infoCard("需要开启通知使用权",

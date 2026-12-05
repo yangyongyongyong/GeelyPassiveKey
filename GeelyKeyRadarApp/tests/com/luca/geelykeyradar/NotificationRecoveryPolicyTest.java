@@ -7,6 +7,7 @@ public final class NotificationRecoveryPolicyTest {
         immediateRebindHonorsCooldown();
         statusRequestsUserActionAfterTenSeconds();
         connectionAndAccessGatesWin();
+        componentRestartOnlyAfterRepeatedFailure();
         System.out.println("NotificationRecoveryPolicyTest passed");
     }
 
@@ -72,6 +73,25 @@ public final class NotificationRecoveryPolicyTest {
         check("listener_recovery=connected".equals(
                         NotificationRecoveryPolicy.recoveryStatus(true, true, 60_000L)),
                 "连接状态必须可诊断");
+    }
+
+    private static void componentRestartOnlyAfterRepeatedFailure() {
+        check(!NotificationRecoveryPolicy.shouldRestartComponent(true, false, 0, -1L),
+                "首次失联必须先尝试官方 requestRebind");
+        check(!NotificationRecoveryPolicy.shouldRestartComponent(true, false, 1, -1L),
+                "一次失败不能立刻关闭监听组件");
+        check(NotificationRecoveryPolicy.shouldRestartComponent(true, false, 2, -1L),
+                "连续两次 requestRebind 未恢复后才允许组件重启");
+        check(!NotificationRecoveryPolicy.shouldRestartComponent(true, false, 2,
+                        NotificationRecoveryPolicy.COMPONENT_RESTART_COOLDOWN_MS - 1L),
+                "组件重启冷却内不得反复禁用启用");
+        check(NotificationRecoveryPolicy.shouldRestartComponent(true, false, 2,
+                        NotificationRecoveryPolicy.COMPONENT_RESTART_COOLDOWN_MS),
+                "冷却期满允许再次尝试组件恢复");
+        check(!NotificationRecoveryPolicy.shouldRestartComponent(true, true, 9, -1L),
+                "监听已连接时绝不能重启组件");
+        check(!NotificationRecoveryPolicy.shouldRestartComponent(false, false, 9, -1L),
+                "系统授权不在时不得修改组件状态");
     }
 
     private static void check(boolean condition, String message) {

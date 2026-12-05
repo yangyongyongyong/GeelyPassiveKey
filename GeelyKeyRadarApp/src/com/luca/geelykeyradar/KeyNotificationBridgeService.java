@@ -159,6 +159,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     private static long lastRebindRequestAtMs = 0L;
     private static int listenerRebindAttempts = 0;
     private static long lastMissingRescanAtMs = 0L;
+    private static long lastComponentRestartAtMs = 0L;
     private static volatile long pendingFastRescanDurationMs = 0L;
     private static volatile String lastRecoveryDiagnostic = "listener_recovery=waiting";
 
@@ -323,6 +324,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             if (cur != null && cur.listenerConnected) {
                 listenerDownSinceMs = 0L;
                 listenerRebindAttempts = 0;
+                lastComponentRestartAtMs = 0L;
                 lastRecoveryDiagnostic = "listener_recovery=connected";
                 cur.scanExistingNotifications();
                 return;
@@ -363,6 +365,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         if (connected) {
             listenerDownSinceMs = 0L;
             listenerRebindAttempts = 0;
+            lastComponentRestartAtMs = 0L;
             lastRecoveryDiagnostic = NotificationRecoveryPolicy.recoveryStatus(true, true, 0L);
             rescanIfMissing(now);
             return;
@@ -373,6 +376,12 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
         long downMs = Math.max(0L, now - listenerDownSinceMs);
         lastRecoveryDiagnostic = NotificationRecoveryPolicy.recoveryStatus(true, false, downMs);
+        long sinceComponentRestart = lastComponentRestartAtMs <= 0L
+                ? -1L : Math.max(0L, now - lastComponentRestartAtMs);
+        if (NotificationRecoveryPolicy.shouldRestartComponent(
+                true, false, listenerRebindAttempts, sinceComponentRestart)) {
+            restartListenerComponent(context, "rebind_attempts=" + listenerRebindAttempts);
+        }
         requestRecoveryIfDue(context, "down_ms=" + downMs, now);
     }
 
@@ -423,6 +432,33 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             }
         } catch (Throwable t) {
             DiagnosticLog.bridgeError("Notification", "LISTENER_REBIND_REQUEST_ERROR", t);
+        }
+    }
+
+    /** requestRebind 无法救回被厂商系统丢弃的监听时，做一次可回滚的组件级重启。 */
+    private static void restartListenerComponent(Context context, String reason) {
+        if (context == null) return;
+        ComponentName component = new ComponentName(context, KeyNotificationBridgeService.class);
+        PackageManager manager = context.getPackageManager();
+        lastComponentRestartAtMs = SystemClock.elapsedRealtime();
+        try {
+            int original = manager.getComponentEnabledSetting(component);
+            manager.setComponentEnabledSetting(component,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP);
+            manager.setComponentEnabledSetting(component,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP);
+            DiagnosticLog.event("Notification", "LISTENER_COMPONENT_RESTART",
+                    "reason=" + reason + " original_state=" + original);
+        } catch (Throwable error) {
+            try {
+                manager.setComponentEnabledSetting(component,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP);
+            } catch (Throwable ignored) {
+            }
+            DiagnosticLog.bridgeError("Notification", "LISTENER_COMPONENT_RESTART_ERROR", error);
         }
     }
 

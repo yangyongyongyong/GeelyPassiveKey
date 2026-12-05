@@ -6,6 +6,9 @@ final class NotificationRecoveryPolicy {
     static final long IMMEDIATE_REBIND_COOLDOWN_MS = 5_000L;
     static final long USER_CLICK_COOLDOWN_MS = 1_500L;
     static final long LONG_RETRY_MS = 300_000L;
+    /** 普通 requestRebind 连续失败后，才允许做一次组件级安全重启。 */
+    static final int COMPONENT_RESTART_AFTER_REBINDS = 2;
+    static final long COMPONENT_RESTART_COOLDOWN_MS = 60_000L;
 
     private static final long[] RETRY_DELAYS_MS = {
             0L, 2_000L, 5_000L, 10_000L, 30_000L, 60_000L, LONG_RETRY_MS
@@ -42,5 +45,15 @@ final class NotificationRecoveryPolicy {
         return downMs >= USER_ACTION_AFTER_MS
                 ? "listener_recovery=needs_user_access_toggle"
                 : "listener_recovery=rebinding";
+    }
+
+    /** 系统丢弃监听时 requestRebind 可能无效；连续失败后才升级为组件重启，避免误把授权状态改坏。 */
+    static boolean shouldRestartComponent(boolean accessEnabled, boolean listenerConnected,
+                                          int rebindAttempts, long sinceLastComponentRestartMs) {
+        if (!accessEnabled || listenerConnected || rebindAttempts < COMPONENT_RESTART_AFTER_REBINDS) {
+            return false;
+        }
+        return sinceLastComponentRestartMs < 0L
+                || sinceLastComponentRestartMs >= COMPONENT_RESTART_COOLDOWN_MS;
     }
 }
