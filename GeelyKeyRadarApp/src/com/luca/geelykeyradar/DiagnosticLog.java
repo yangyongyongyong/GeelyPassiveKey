@@ -23,6 +23,7 @@ final class DiagnosticLog {
     private static volatile String traceRun = "none";
     private static volatile String deviceUid = "unavailable";
     private static volatile String appVersion = "unknown";
+    private static volatile ProcessExitSummary latestExitSummary = ProcessExitSummary.none();
     private static long lastBridgeErrorAtMs;
 
     /** 每个进程初始化一次随机会话和本地脱敏盐，不写出偏好原文。 */
@@ -45,8 +46,11 @@ final class DiagnosticLog {
                     + " official_app=" + packageVersion(application, GeelyBridge.GEELY_PKG)
                     + " android=" + Build.VERSION.RELEASE + " sdk=" + Build.VERSION.SDK_INT
                     + " brand=" + Build.BRAND + " model=" + Build.MODEL;
+            // 启动时先落下当天进程退出原因，服务随后BEGIN时即可在首页/日志中引用。
+            recordProcessExitSummary(application);
             event("Lifecycle", "PROCESS_START", environment);
             recordPreviousExits(application);
+            recordProcessStarts(application);
         } catch (RuntimeException unavailable) {
             Log.w("PassiveDiagnostics", "日志初始化失败 " + unavailable.getClass().getSimpleName());
         }
@@ -122,6 +126,83 @@ final class DiagnosticLog {
     /** 返回固定日志UID，供界面复制和上传元数据使用。 */
     static String deviceUid() {
         return deviceUid;
+    }
+
+    /** 当前进程启动后缓存的最近一次系统退出；不能在每500ms心跳中反复查询Binder。 */
+    static ProcessExitSummary processExitSummary() {
+        return latestExitSummary;
+    }
+
+    /** 只读取最近一条退出记录，确保用户刚刚强停/划掉时不会被更早的冻结记录覆盖。 */
+    private static ProcessExitSummary readLatestExit(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 30) {
+            return ProcessExitSummary.unavailable("REQUIRES_API_30");
+        }
+        try {
+            ActivityManager manager = (ActivityManager) context.getApplicationContext()
+                    .getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return ProcessExitSummary.none();
+            List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(
+                    context.getPackageName(), 0, 3);
+            for (ApplicationExitInfo exit : exits) {
+                if (exit == null) continue;
+                int reason = exit.getReason();
+                ProcessStateSummaryCodec.State state = ProcessStateSummaryCodec.decode(
+                        exit.getProcessStateSummary());
+                long stageAgeMs = state.isEmpty() ? -1L
+                        : Math.max(0L, SystemClock.elapsedRealtime() - state.monoMs);
+                return new ProcessExitSummary(true, reason, exitReason(reason),
+                        exit.getTimestamp(), exit.getImportance(), "",
+                        oneLine(exit.getDescription(), 160), state.stage, stageAgeMs);
+            }
+        } catch (RuntimeException ignored) {
+            return ProcessExitSummary.unavailable("QUERY_FAILED");
+        }
+        return ProcessExitSummary.unavailable("NO_RECORDS");
+    }
+
+    static final class ProcessExitSummary {
+        final boolean available;
+        final int reasonCode;
+        final String reason;
+        final long atWallMs;
+        final int importance;
+        final String unavailableReason;
+        final String description;
+        final String processStage;
+        final long processStageAgeMs;
+
+        private ProcessExitSummary(boolean available, int reasonCode, String reason,
+                                   long atWallMs, int importance, String unavailableReason,
+                                   String description, String processStage, long processStageAgeMs) {
+            this.available = available;
+            this.reasonCode = reasonCode;
+            this.reason = reason;
+            this.atWallMs = atWallMs;
+            this.importance = importance;
+            this.unavailableReason = unavailableReason == null ? "" : unavailableReason;
+            this.description = description == null ? "" : description;
+            this.processStage = processStage == null ? "" : processStage;
+            this.processStageAgeMs = processStageAgeMs;
+        }
+
+        static ProcessExitSummary none() {
+            return new ProcessExitSummary(false, 0, "NONE", 0L, 0, "",
+                    "", "", -1L);
+        }
+
+        static ProcessExitSummary unavailable(String reason) {
+            return new ProcessExitSummary(false, 0, "NONE", 0L, 0, reason,
+                    "", "", -1L);
+        }
+
+        boolean isSystemFreeze() {
+            return available && "FREEZER".equals(reason);
+        }
+
+        boolean isUserInitiated() {
+            return BackgroundHealthPolicy.isUserInitiatedExit(reasonCode);
+        }
     }
 
     /** 当前进程启动时固化的安装包版本。 */
@@ -200,15 +281,136 @@ final class DiagnosticLog {
             List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, 3);
             if (exits.isEmpty()) event("Lifecycle", "PROCESS_EXIT_HISTORY", "records=0");
             for (ApplicationExitInfo exit : exits) {
+                ProcessStateSummaryCodec.State state = ProcessStateSummaryCodec.decode(
+                        exit.getProcessStateSummary());
                 event("Lifecycle", "PREVIOUS_PROCESS_EXIT", "pid=" + exit.getPid()
                         + " at_ms=" + exit.getTimestamp() + " reason=" + exitReason(exit.getReason())
                         + " reason_code=" + exit.getReason() + " status=" + exit.getStatus()
                         + " importance=" + exit.getImportance() + " pss_kb=" + exit.getPss()
-                        + " rss_kb=" + exit.getRss());
+                        + " rss_kb=" + exit.getRss()
+                        + " description=" + oneLine(exit.getDescription(), 160)
+                        + " process_state=" + ProcessStateSummaryCodec.display(
+                                state, SystemClock.elapsedRealtime()));
             }
         } catch (RuntimeException unavailable) {
             detail("Lifecycle", "PROCESS_EXIT_HISTORY_ERROR", DiagnosticText.errorSummary(unavailable));
         }
+    }
+
+    /** 只要最近三条历史中有一条系统冻结，就为本次启动生成一条可用于首页的摘要。 */
+    private static void recordProcessExitSummary(Context context) {
+        ProcessExitSummary summary = readLatestExit(context);
+        latestExitSummary = summary;
+        if (!summary.available) {
+            event("Lifecycle", "PROCESS_EXIT_SUMMARY", "available=false reason="
+                    + summary.unavailableReason);
+            return;
+        }
+        event("Lifecycle", "PROCESS_EXIT_SUMMARY", "available=true reason=" + summary.reason
+                + " reason_code=" + summary.reasonCode + " at_ms=" + summary.atWallMs
+                + " importance=" + summary.importance
+                + " freezer=" + summary.isSystemFreeze()
+                + " description=" + summary.description
+                + " process_stage=" + summary.processStage
+                + " process_stage_age_ms=" + summary.processStageAgeMs);
+    }
+
+    /** 进程死亡前写入最多128字节的阶段摘要；不写MAC、VIN、账号或钥匙数据。 */
+    static void setProcessStage(Context context, String stage, String detail) {
+        if (context == null || Build.VERSION.SDK_INT < 30) return;
+        try {
+            ActivityManager manager = (ActivityManager) context.getApplicationContext()
+                    .getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return;
+            ProcessStateSummaryCodec.State state = new ProcessStateSummaryCodec.State(
+                    stage, SystemClock.elapsedRealtime(), System.currentTimeMillis(), detail);
+            manager.setProcessStateSummary(ProcessStateSummaryCodec.encode(state));
+        } catch (Throwable ignored) {
+            // 诊断写入失败不能影响服务或车控。
+        }
+    }
+
+    /** Android 15+ 的进程启动原因；单独隔离，旧系统不解析新类型。 */
+    private static void recordProcessStarts(Context context) {
+        if (Build.VERSION.SDK_INT < 35) {
+            event("Lifecycle", "PROCESS_START_HISTORY", "supported=false");
+            return;
+        }
+        Api35.record(context);
+    }
+
+    private static final class Api35 {
+        static void record(Context context) {
+            try {
+                ActivityManager manager = (ActivityManager) context.getApplicationContext()
+                        .getSystemService(Context.ACTIVITY_SERVICE);
+                if (manager == null) return;
+                java.util.List<android.app.ApplicationStartInfo> starts =
+                        manager.getHistoricalProcessStartReasons(3);
+                if (starts.isEmpty()) {
+                    event("Lifecycle", "PROCESS_START_HISTORY", "records=0");
+                    return;
+                }
+                for (android.app.ApplicationStartInfo start : starts) {
+                    if (start == null) continue;
+                    String component = Build.VERSION.SDK_INT >= 36
+                            ? startComponent(start.getStartComponent()) : "unknown";
+                    event("Lifecycle", "PREVIOUS_PROCESS_START",
+                            "pid=" + start.getPid()
+                                    + " reason=" + startReason(start.getReason())
+                                    + " reason_code=" + start.getReason()
+                                    + " start_type=" + startType(start.getStartType())
+                                    + " start_component=" + component
+                                    + " startup_state=" + start.getStartupState()
+                                    + " force_stopped=" + start.wasForceStopped());
+                }
+            } catch (Throwable error) {
+                detail("Lifecycle", "PROCESS_START_HISTORY_ERROR",
+                        DiagnosticText.errorSummary(error));
+            }
+        }
+
+        private static String startReason(int reason) {
+            switch (reason) {
+                case android.app.ApplicationStartInfo.START_REASON_ALARM: return "ALARM";
+                case android.app.ApplicationStartInfo.START_REASON_BACKUP: return "BACKUP";
+                case android.app.ApplicationStartInfo.START_REASON_BOOT_COMPLETE: return "BOOT_COMPLETE";
+                case android.app.ApplicationStartInfo.START_REASON_BROADCAST: return "BROADCAST";
+                case android.app.ApplicationStartInfo.START_REASON_CONTENT_PROVIDER: return "CONTENT_PROVIDER";
+                case android.app.ApplicationStartInfo.START_REASON_JOB: return "JOB";
+                case android.app.ApplicationStartInfo.START_REASON_LAUNCHER: return "LAUNCHER";
+                case android.app.ApplicationStartInfo.START_REASON_LAUNCHER_RECENTS: return "LAUNCHER_RECENTS";
+                case android.app.ApplicationStartInfo.START_REASON_PUSH: return "PUSH";
+                case android.app.ApplicationStartInfo.START_REASON_SERVICE: return "SERVICE";
+                case android.app.ApplicationStartInfo.START_REASON_START_ACTIVITY: return "START_ACTIVITY";
+                default: return "OTHER";
+            }
+        }
+
+        private static String startType(int type) {
+            switch (type) {
+                case android.app.ApplicationStartInfo.START_TYPE_COLD: return "COLD";
+                case android.app.ApplicationStartInfo.START_TYPE_WARM: return "WARM";
+                case android.app.ApplicationStartInfo.START_TYPE_HOT: return "HOT";
+                default: return "UNSET";
+            }
+        }
+
+        private static String startComponent(int component) {
+            switch (component) {
+                case android.app.ApplicationStartInfo.START_COMPONENT_ACTIVITY: return "ACTIVITY";
+                case android.app.ApplicationStartInfo.START_COMPONENT_BROADCAST: return "BROADCAST";
+                case android.app.ApplicationStartInfo.START_COMPONENT_SERVICE: return "SERVICE";
+                case android.app.ApplicationStartInfo.START_COMPONENT_CONTENT_PROVIDER: return "CONTENT_PROVIDER";
+                default: return "OTHER";
+            }
+        }
+    }
+
+    private static String oneLine(String value, int max) {
+        if (value == null) return "";
+        String cleaned = value.replace('\n', ' ').replace('\r', ' ').trim();
+        return cleaned.length() <= max ? cleaned : cleaned.substring(0, max) + "…";
     }
 
     /** 退出原因同时保留数值，厂商未知原因也可继续关联。 */
@@ -223,6 +425,7 @@ final class DiagnosticLog {
             case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "PERMISSION_CHANGE";
             case ApplicationExitInfo.REASON_SIGNALED: return "SIGNALED";
             case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "RESOURCE_USAGE";
+            case 14: return Build.VERSION.SDK_INT >= 33 ? "FREEZER" : "OTHER_OR_UNKNOWN";
             default: return "OTHER_OR_UNKNOWN";
         }
     }

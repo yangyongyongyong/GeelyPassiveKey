@@ -166,6 +166,10 @@ final class LogUploadClient {
     }
 
     private static byte[] readFile(File file) throws Exception {
+        // 先按服务端上限拒绝，避免日志历史异常增长时先把整包读入内存。
+        if (file.length() > LogUploadPolicy.MAX_ARCHIVE_BYTES) {
+            throw new IllegalArgumentException("日志包超过1.8 MB，请先清理旧日志后重试");
+        }
         try (InputStream input = new BufferedInputStream(new FileInputStream(file));
              ByteArrayOutputStream output = new ByteArrayOutputStream((int) Math.min(file.length(), 2_000_000))) {
             byte[] buffer = new byte[16384];

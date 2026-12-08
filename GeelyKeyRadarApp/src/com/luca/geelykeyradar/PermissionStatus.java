@@ -1,6 +1,8 @@
 package com.luca.geelykeyradar;
 
 import android.Manifest;
+import android.app.ActivityManager;
+import android.app.usage.UsageStatsManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.Context;
@@ -38,7 +40,14 @@ final class PermissionStatus {
         VehicleIdentityStore store = new VehicleIdentityStore(app);
         input.serviceEnabled = status != null ? status.serviceEnabled : store.isServiceEnabled();
         input.serviceRunning = PassiveKeyService.isRunning();
-        input.batteryWhitelisted = isBatteryWhitelisted(app);
+        BackgroundRestrictionPolicy.Input background = readBackgroundRestrictions(app);
+        input.batteryWhitelisted = background.batteryWhitelisted;
+        input.backgroundRestricted = background.backgroundRestricted;
+        input.appStandbyBucket = background.appStandbyBucket;
+        input.lowPowerStandbyEnabled = background.lowPowerStandbyEnabled;
+        input.lowPowerStandbyExempt = background.lowPowerStandbyExempt;
+        input.powerSaveMode = background.powerSaveMode;
+        input.deviceIdleMode = background.deviceIdleMode;
         SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         input.vendorBackgroundConfirmed = prefs.getBoolean(KEY_VENDOR_BACKGROUND_CONFIRMED, false);
         return input;
@@ -70,6 +79,44 @@ final class PermissionStatus {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /** 读取电池白名单之外仍可能冻结应用的系统状态；单项失败只标记未知。 */
+    static BackgroundRestrictionPolicy.Input readBackgroundRestrictions(Context context) {
+        BackgroundRestrictionPolicy.Input input = new BackgroundRestrictionPolicy.Input();
+        if (context == null) return input;
+        Context app = context.getApplicationContext();
+        input.batteryWhitelisted = isBatteryWhitelisted(app);
+        try {
+            UsageStatsManager usage = (UsageStatsManager) app.getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usage != null && Build.VERSION.SDK_INT >= 28) {
+                input.appStandbyBucket = usage.getAppStandbyBucket();
+            }
+        } catch (Throwable ignored) {
+            input.appStandbyBucket = BackgroundRestrictionPolicy.BUCKET_UNKNOWN;
+        }
+        try {
+            ActivityManager activity = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
+            if (activity != null && Build.VERSION.SDK_INT >= 28) {
+                input.backgroundRestricted = activity.isBackgroundRestricted();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            PowerManager power = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+            if (power != null) {
+                input.powerSaveMode = power.isPowerSaveMode();
+                input.deviceIdleMode = power.isDeviceIdleMode();
+                if (Build.VERSION.SDK_INT >= 33) {
+                    input.lowPowerStandbyEnabled = power.isLowPowerStandbyEnabled();
+                }
+                if (Build.VERSION.SDK_INT >= 34) {
+                    input.lowPowerStandbyExempt = power.isExemptFromLowPowerStandby();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return input;
     }
 
     static boolean vendorBackgroundConfirmed(Context context) {

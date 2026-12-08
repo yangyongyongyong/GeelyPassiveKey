@@ -23,6 +23,7 @@ public final class DiagnosticsTest {
         compatibilityAttachmentRemainsRaw();
         actionSnapshotUsesThreeMinuteWindowAndKeepsConfiguration();
         actionSnapshotPrunesOldestAtOneHundred();
+        exportCarriesOnlyThreeNewestActionSnapshots();
         processMarkerDistinguishesUncleanStop();
         System.out.println("DiagnosticsTest passed");
     }
@@ -230,6 +231,67 @@ public final class DiagnosticsTest {
                     .listFiles((dir, name) -> name.endsWith(".zip"));
             check(files != null && files.length == DiagnosticSnapshotWindow.MAX_FILES,
                     "动作快照必须限制为100个");
+        } finally {
+            store.close();
+            deleteTemporary(directory);
+        }
+    }
+
+    /** 普通诊断导出只附带最近三次合法动作ZIP，不能混入旧文件或其他偏好。 */
+    private static void exportCarriesOnlyThreeNewestActionSnapshots() throws Exception {
+        Path directory = Files.createTempDirectory("diagnostic-recent-actions-test-");
+        DiagnosticLogStore store = new DiagnosticLogStore(directory.toFile(), "recent", 11, "salt");
+        try {
+            long base = 1_794_735_600_000L;
+            File[] created = new File[5];
+            for (int index = 0; index < created.length; index++) {
+                created[index] = store.captureActionSnapshot("UNLOCK",
+                        "connect_dbm=-95 unlock_dbm=-75 lock_dbm=-85 dwell_ms=2000",
+                        base + index * 1000L, index).get(10L, TimeUnit.SECONDS);
+                Files.setLastModifiedTime(created[index].toPath(),
+                        java.nio.file.attribute.FileTime.fromMillis(base + index * 1000L));
+            }
+            Files.writeString(directory.resolve("private-prefs.xml"), "token=do-not-export");
+            File archive = store.export(directory.resolve("recent.zip").toFile(), "state=ok",
+                    base + 10_000L, 20_000L).get(10L, TimeUnit.SECONDS);
+            try (ZipFile zip = new ZipFile(archive)) {
+                Set<String> names = new HashSet<>();
+                zip.stream().forEach(entry -> names.add(entry.getName()));
+                check(names.contains("recent-actions/" + created[2].getName())
+                                && names.contains("recent-actions/" + created[3].getName())
+                                && names.contains("recent-actions/" + created[4].getName()),
+                        "普通导出必须附带最近三次动作快照");
+                check(!names.contains("recent-actions/" + created[0].getName())
+                                && !names.contains("recent-actions/" + created[1].getName()),
+                        "第四次及更早动作不得进入普通导出");
+                check(names.stream().noneMatch(name -> name.contains("private-prefs")),
+                        "偏好文件绝不能进入普通导出");
+                check(names.stream().allMatch(name -> !name.startsWith("/")
+                                && !name.contains("..") && !name.contains("\\")),
+                        "动作快照ZIP路径必须保持安全相对路径");
+                String summary = new String(zip.getInputStream(zip.getEntry("summary.txt"))
+                        .readAllBytes(), StandardCharsets.UTF_8);
+                check(summary.contains("recent_action_snapshots=3")
+                                && summary.contains("recent_action_limit=3"),
+                        "summary必须明确记录附带数量和上限");
+            }
+            File noActions = store.export(directory.resolve("no-actions.zip").toFile(), "state=ok",
+                    base + 20_000L, 21_000L).get(10L, TimeUnit.SECONDS);
+            try (ZipFile zip = new ZipFile(noActions)) {
+                check(zip.getEntry("recent-actions/" + created[4].getName()) != null,
+                        "无新动作时仍可读取现有最近快照");
+            }
+            store.clear(base + 30_000L, 22_000L);
+            store.flush().get(10L, TimeUnit.SECONDS);
+            check(new File(directory.toFile(), DiagnosticLogStore.ACTION_SNAPSHOT_DIR).exists(),
+                    "清空日志不得删除动作快照目录");
+            File history = store.exportActionSnapshots(directory.resolve("history.zip").toFile(),
+                    "state=ok", base + 40_000L, 23_000L).get(10L, TimeUnit.SECONDS);
+            try (ZipFile zip = new ZipFile(history)) {
+                check(zip.getEntry("action-snapshots/" + created[4].getName()) != null
+                                && zip.getEntry("action-snapshots/" + created[0].getName()) != null,
+                        "动作快照合集应保留全部现存快照且不再嵌套 recent-actions");
+            }
         } finally {
             store.close();
             deleteTemporary(directory);

@@ -12,6 +12,7 @@ import java.util.regex.Pattern;
 final class DiagnosticSnapshotWindow {
     static final long WINDOW_MS = 3 * 60 * 1000L;
     static final int MAX_FILES = 100;
+    static final int UPLOAD_RECENT_FILES = 3;
     private static final Pattern LOG_TIMESTAMP = Pattern.compile(
             "^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3})([+-]\\d{4})\\b");
     private static final DateTimeFormatter FILE_TIME = DateTimeFormatter

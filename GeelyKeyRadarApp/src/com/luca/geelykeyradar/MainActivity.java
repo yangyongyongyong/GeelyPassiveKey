@@ -36,6 +36,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -68,6 +69,7 @@ public class MainActivity extends Activity {
     private static final int REQUEST_NOTIFICATION_PERMISSION = 1003;
     private static final int REQUEST_WIDGET_BIND = 1005;
     private static final int REQUEST_WIDGET_CONFIGURE = 1006;
+    private static final int REQUEST_RANGING_PERMISSION = 1007;
     private static final ExecutorService LOG_EXPORT_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final ExecutorService LOG_UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final AtomicBoolean LOG_EXPORT_BUSY = new AtomicBoolean();
@@ -140,6 +142,22 @@ public class MainActivity extends Activity {
     private TextView overviewHealthTitleView;
     private TextView overviewHealthDetailView;
     private LinearLayout overviewHealthCard;
+    private LinearLayout overviewServiceAnomalyCard;
+    private TextView overviewServiceAnomalyTitleView;
+    private TextView overviewServiceAnomalyDetailView;
+    private TextView broadcastPeriodStatusView;
+    private Button broadcastPeriodButton;
+    private TextView companionAuxStatusView;
+    private Button companionAuxButton;
+    private TextView unlockTraceView;
+    private TextView bluetoothCapabilityView;
+    private Switch scanStabilitySwitch;
+    private Switch try2mPhySwitch;
+    private TextView rangingDistanceView;
+    private TextView rangingDetailView;
+    private ProgressBar rangingBar;
+    private Button rangingButton;
+    private final BleRangingController rangingController = new BleRangingController();
     private LinearLayout overviewOnboardingCard;
     private TextView overviewOnboardingTitleView;
     private TextView overviewOnboardingDetailView;
@@ -305,6 +323,8 @@ public class MainActivity extends Activity {
             handler.postDelayed(this::promptInstallUpdate, 250L);
         }
         UpdateManager.maybeAutoCheck(this);
+        DailyActiveReporter.maybeReport(this);
+        CompanionDeviceSupport.refresh(this);
         handleUpdateIntent(getIntent());
         handler.removeCallbacks(refreshRunnable);
         handler.post(refreshRunnable);
@@ -312,6 +332,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        stopRanging("页面离开");
         handler.removeCallbacks(refreshRunnable);
         if (bound || binding) {
             try {
@@ -328,6 +349,7 @@ public class MainActivity extends Activity {
     /** 页面销毁时关闭所属设置窗口，不保留旧Activity或尚未保存的输入。 */
     @Override
     protected void onDestroy() {
+        stopRanging("页面销毁");
         if (thresholdSettingsDialog != null) {
             thresholdSettingsDialog.dismiss();
             thresholdSettingsDialog = null;
@@ -583,6 +605,24 @@ public class MainActivity extends Activity {
             refreshUi();
         });
         overviewPage.addView(hero, cardLp());
+
+        overviewServiceAnomalyCard = clickableCard();
+        overviewServiceAnomalyCard.setVisibility(View.GONE);
+        LinearLayout anomalyHeader = new LinearLayout(this);
+        anomalyHeader.setGravity(Gravity.CENTER_VERTICAL);
+        overviewServiceAnomalyTitleView = text("后台服务异常", 16, COLOR_RED, Typeface.BOLD);
+        anomalyHeader.addView(overviewServiceAnomalyTitleView, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        anomalyHeader.addView(text("›", 28, COLOR_RED, Typeface.NORMAL));
+        overviewServiceAnomalyCard.addView(anomalyHeader);
+        overviewServiceAnomalyDetailView = text("", 13, COLOR_TEXT, Typeface.NORMAL);
+        LinearLayout.LayoutParams anomalyDetailLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        anomalyDetailLp.topMargin = dp(8);
+        overviewServiceAnomalyCard.addView(overviewServiceAnomalyDetailView, anomalyDetailLp);
+        overviewServiceAnomalyCard.setOnClickListener(v ->
+                startActivity(new Intent(MainActivity.this, PermissionGuideActivity.class)));
+        overviewPage.addView(overviewServiceAnomalyCard, cardLp());
 
         addSection(overviewPage, "快捷控制");
         LinearLayout manualCard = card();
@@ -946,6 +986,100 @@ public class MainActivity extends Activity {
                 11, COLOR_MUTED, Typeface.NORMAL), supportLp());
         maintenancePage.addView(rssiChartCard, cardLp());
 
+        LinearLayout rangingCard = card();
+        rangingCard.addView(text("Android 16 实时测距（实验）", 16, COLOR_TEXT, Typeface.BOLD));
+        rangingDistanceView = text("--", 44, COLOR_TEXT, Typeface.BOLD);
+        LinearLayout.LayoutParams rangingDistanceLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rangingDistanceLp.topMargin = dp(4);
+        rangingCard.addView(rangingDistanceView, rangingDistanceLp);
+        rangingBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        rangingBar.setMax(1000);
+        rangingBar.setProgress(0);
+        rangingBar.setIndeterminate(false);
+        rangingBar.setProgressTintList(ColorStateList.valueOf(COLOR_PRIMARY));
+        rangingBar.setProgressBackgroundTintList(ColorStateList.valueOf(COLOR_SURFACE_HIGH));
+        LinearLayout.LayoutParams rangingBarLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10));
+        rangingBarLp.topMargin = dp(6);
+        rangingCard.addView(rangingBar, rangingBarLp);
+        rangingDetailView = text("尚未开始实时测距", 12, COLOR_MUTED, Typeface.NORMAL);
+        rangingDetailView.setLineSpacing(dp(2), 1.08f);
+        rangingCard.addView(rangingDetailView, supportLp());
+        rangingButton = tonalButton("开始实时测距");
+        rangingButton.setOnClickListener(v -> toggleRanging());
+        rangingCard.addView(rangingButton, buttonLp());
+        rangingCard.addView(text("需要 Android 16、系统 RANGING_SERVICE 与测距权限。测距会占用蓝牙扫描，建议停车调试时开启。",
+                11, COLOR_MUTED, Typeface.NORMAL), supportLp());
+        maintenancePage.addView(rangingCard, cardLp());
+
+        LinearLayout unlockTraceCard = card();
+        unlockTraceCard.addView(text("最近解锁链路", 16, COLOR_TEXT, Typeface.BOLD));
+        unlockTraceView = text("尚无本车链路", 12, COLOR_MUTED, Typeface.NORMAL);
+        unlockTraceView.setTypeface(Typeface.MONOSPACE);
+        unlockTraceView.setLineSpacing(dp(2), 1.08f);
+        unlockTraceCard.addView(unlockTraceView, supportLp());
+        unlockTraceCard.addView(text("从真实广播采集时间起算；阶段括号内为相对上一阶段的增量。",
+                11, COLOR_MUTED, Typeface.NORMAL), supportLp());
+        maintenancePage.addView(unlockTraceCard, cardLp());
+
+        LinearLayout capabilityCard = card();
+        capabilityCard.addView(text("蓝牙能力与车多 A/B", 16, COLOR_TEXT, Typeface.BOLD));
+        bluetoothCapabilityView = text("读取控制器能力…", 12, COLOR_MUTED, Typeface.NORMAL);
+        bluetoothCapabilityView.setLineSpacing(dp(2), 1.08f);
+        capabilityCard.addView(bluetoothCapabilityView, supportLp());
+        scanStabilitySwitch = switchToggle();
+        settingSwitches = true;
+        scanStabilitySwitch.setChecked(new VehicleIdentityStore(this).isScanStabilityModeEnabled());
+        settingSwitches = false;
+        scanStabilitySwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingSwitches) return;
+            if (service != null) service.setScanStabilityMode(isChecked);
+            else new VehicleIdentityStore(MainActivity.this).setScanStabilityModeEnabled(isChecked);
+            refreshUi();
+        });
+        addSwitchRow(capabilityCard, "车多稳定优先（实验）",
+                "把扫描匹配改为 STICKY；更稳但可能更慢，需用链路埋点 A/B", scanStabilitySwitch, false);
+        try2mPhySwitch = switchToggle();
+        settingSwitches = true;
+        try2mPhySwitch.setChecked(new VehicleIdentityStore(this).isTry2mPhyEnabled());
+        settingSwitches = false;
+        try2mPhySwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingSwitches) return;
+            if (service != null) service.setTry2mPhy(isChecked);
+            else new VehicleIdentityStore(MainActivity.this).setTry2mPhyEnabled(isChecked);
+            refreshUi();
+        });
+        addSwitchRow(capabilityCard, "连接后尝试 2M PHY（实验）",
+                "控制器和车端都支持时才生效，失败会保持 1M", try2mPhySwitch, false);
+        maintenancePage.addView(capabilityCard, cardLp());
+
+        LinearLayout broadcastPeriodCard = card();
+        broadcastPeriodCard.addView(text("本车广播周期（临时测试）", 16, COLOR_TEXT, Typeface.BOLD));
+        broadcastPeriodStatusView = text("尚未测试", 12, COLOR_MUTED, Typeface.NORMAL);
+        broadcastPeriodStatusView.setLineSpacing(dp(2), 1.08f);
+        broadcastPeriodCard.addView(broadcastPeriodStatusView, supportLp());
+        broadcastPeriodButton = tonalButton("测试本车广播周期 20 秒");
+        broadcastPeriodButton.setOnClickListener(v -> toggleBroadcastPeriodProbe());
+        broadcastPeriodCard.addView(broadcastPeriodButton, buttonLp());
+        broadcastPeriodCard.addView(text(
+                "测试期间临时暂停自动唤醒与车控，避免银河连接后车机停播；只统计已识别本车广播，5ms内重复回调按一次事件处理。",
+                11, COLOR_MUTED, Typeface.NORMAL), supportLp());
+        maintenancePage.addView(broadcastPeriodCard, cardLp());
+
+        LinearLayout companionAuxCard = card();
+        companionAuxCard.addView(text("系统级辅助（防休眠）", 16, COLOR_TEXT, Typeface.BOLD));
+        companionAuxStatusView = text("读取系统伴生设备状态…", 12, COLOR_MUTED, Typeface.NORMAL);
+        companionAuxStatusView.setLineSpacing(dp(2), 1.08f);
+        companionAuxCard.addView(companionAuxStatusView, supportLp());
+        companionAuxButton = tonalButton("关联车机伴生设备");
+        companionAuxButton.setOnClickListener(v -> manageCompanionAux());
+        companionAuxCard.addView(companionAuxButton, buttonLp());
+        companionAuxCard.addView(text(
+                "Android 12+：系统代扫作为第二路广播输入；完成一次系统关联后，可申请后台运行/联网豁免并观察车机出现。不会替代银河 DK 鉴权。",
+                11, COLOR_MUTED, Typeface.NORMAL), supportLp());
+        maintenancePage.addView(companionAuxCard, cardLp());
+
         LinearLayout runtimeCard = card();
         runtimeCard.addView(text("运行详情", 16, COLOR_TEXT, Typeface.BOLD));
         statusView = text("", 12, COLOR_MUTED, Typeface.NORMAL);
@@ -981,10 +1115,10 @@ public class MainActivity extends Activity {
         uploadLogStatusView.setTextIsSelectable(true);
         logCard.addView(uploadLogStatusView, supportLp());
         uploadLogButton = filledButton("上传排查日志给开发者");
-        uploadLogButton.setContentDescription("手动生成脱敏日志并上传到 geelylog 服务，便于开发者排查");
+        uploadLogButton.setContentDescription("手动生成脱敏日志并上传到 geelylog 服务，自动附带最近三次解闭锁动作快照");
         uploadLogButton.setOnClickListener(view -> promptLogUpload(false));
         logCard.addView(uploadLogButton, buttonLp());
-        logCard.addView(text("只上传当前诊断ZIP、版本与机型；不含账号、VIN、蓝牙MAC或钥匙密钥。可附问题描述。",
+        logCard.addView(text("只上传当前诊断ZIP、最近3次解闭锁动作快照、版本与机型；不含账号、VIN、蓝牙MAC或钥匙密钥。可附问题描述。",
                 11, COLOR_MUTED, Typeface.NORMAL), supportLp());
         exportLogButton = tonalButton("导出排查日志（ZIP）");
         exportLogButton.setContentDescription("手动导出当前完整日志；解锁和上锁还会自动保存最近三分钟快照");
@@ -1099,6 +1233,7 @@ public class MainActivity extends Activity {
                 tab == TAB_CONTROLS);
         styleNavItem(maintenanceTab, maintenanceTabIconContainer, maintenanceTabIcon, maintenanceTabLabel,
                 tab == TAB_MAINTENANCE);
+        if (tab != TAB_MAINTENANCE) stopRanging("切换页面");
         if (mainScrollView != null) mainScrollView.scrollTo(0, 0);
     }
 
@@ -1145,6 +1280,58 @@ public class MainActivity extends Activity {
         parent.addView(label, lp);
     }
 
+    /** 连续扫描口径只展示真实系统扫描启动时间，并附最近一次中断证据。 */
+    private static String scanContinuityLine(PassiveKeyService.Status status) {
+        if (status == null) return "连续扫描：等待服务绑定";
+        if (!status.scanning) {
+            String interrupted = status.lastScanInterruptedAtWallMs > 0L
+                    ? " · 最近中断 " + formatWallTime(status.lastScanInterruptedAtWallMs)
+                    + interruptReasonLabel(status.lastScanInterruptReason)
+                    : "";
+            return "连续扫描：当前未扫描" + interrupted;
+        }
+        String line = status.continuousScanStartedAtWallMs > 0L
+                ? "连续扫描开始：" + formatWallTime(status.continuousScanStartedAtWallMs)
+                + " · 已持续 " + formatDuration(Math.max(0L,
+                System.currentTimeMillis() - status.continuousScanStartedAtWallMs))
+                : "连续扫描：本次启动时间未知";
+        if (status.lastScanInterruptedAtWallMs > 0L) {
+            line += "\n最近中断：" + formatWallTime(status.lastScanInterruptedAtWallMs)
+                    + interruptReasonLabel(status.lastScanInterruptReason);
+        } else {
+            line += "\n最近中断：本次启动以来未记录";
+        }
+        return line;
+    }
+
+    private static String formatWallTime(long wallMs) {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date(wallMs));
+    }
+
+    private static String formatDuration(long durationMs) {
+        long totalSeconds = Math.max(0L, durationMs) / 1000L;
+        long hours = totalSeconds / 3600L;
+        long minutes = (totalSeconds % 3600L) / 60L;
+        long seconds = totalSeconds % 60L;
+        return hours > 0L ? String.format(Locale.ROOT, "%d小时%02d分%02d秒", hours, minutes, seconds)
+                : String.format(Locale.ROOT, "%d分%02d秒", minutes, seconds);
+    }
+
+    private static String interruptReasonLabel(String reason) {
+        if (reason == null || reason.isEmpty()) return "";
+        switch (reason) {
+            case "SERVICE_DISABLED": return "（用户关闭总开关）";
+            case "BLUETOOTH_OFF": return "（系统蓝牙关闭）";
+            case "SERVICE_STOPPED": return "（服务停止）";
+            case "COMPATIBILITY_CAPTURE_SWITCH": return "（兼容抓包切换）";
+            case "HEALTH_RESTART": return "（扫描健康检查重建）";
+            case "CONTROL_RECOVERY": return "（车控恢复扫描）";
+            case "POWER_SAVE_MODE_SWITCH": return "（省电模式切换）";
+            case "FILTER_OR_MODE_RECONFIGURE": return "（过滤/扫描模式调整）";
+            default: return "（" + reason + "）";
+        }
+    }
+
     /** 刷新独立的官方连接、测距状态和已交付次数，不把尝试次数当作锁车成功。 */
     private void refreshUi() {
         boolean logBusy = logOperationBusy();
@@ -1161,6 +1348,9 @@ public class MainActivity extends Activity {
         boolean btPermission = hasBluetoothPermissions();
         refreshLiveActivity(status, notificationAccess, listenerConnected);
         refreshActionSnapshotUi();
+        refreshBroadcastPeriodProbe();
+        refreshCompanionAuxUi();
+        refreshLatencyUi(status);
         PermissionAudit.Result audit = PermissionAudit.evaluate(PermissionStatus.read(this, status));
         UpdateManager.Snapshot update = UpdateManager.snapshot(this);
         permissionView.setText(permissionCardText(audit));
@@ -1191,6 +1381,7 @@ public class MainActivity extends Activity {
                     "服务总开关：" + (status.serviceEnabled ? "开启 (运行中)" : "已关闭 (完全停止操作)") + "\n"
                             + "蓝牙：" + (status.bluetoothOn ? "已开启" : "未开启")
                             + (status.scanning ? " · 扫描中" : "") + "\n"
+                            + scanContinuityLine(status) + "\n"
                             + "官方端：" + OfficialBrandPolicy.displayNameForBrand(status.activeBrand)
                             + " (" + (status.geelyConnected ? "已连接" : "未连接") + ")\n"
                             + "车库启用：" + status.garageEnabledCount + "/" + status.garageCount + " 台"
@@ -1210,7 +1401,9 @@ public class MainActivity extends Activity {
                             + "小组件备用：" + (status.widgetFallbackEnabled
                                     ? status.widgetStatus : "未启用（可选）") + "\n"
                             + "最近动作：" + status.lastAction + "\n"
-                            + "指令已交付（解锁/上锁）：" + status.unlockCount + " / " + status.lockCount
+                            + "指令已交付（解锁/上锁）：" + status.unlockCount + " / " + status.lockCount + "\n"
+                            + "动作快照上限：" + DiagnosticSnapshotWindow.UPLOAD_RECENT_FILES
+                            + " 次（随日志上传）"
             );
 
             if (status.identityLearned) {
@@ -1527,6 +1720,7 @@ public class MainActivity extends Activity {
                     + (status.wiredCharging && status.blockWhenCharging ? " · 插线禁控中" : ""));
         }
 
+        refreshBackgroundHealth(status);
         refreshBrandAndGarageUi(status);
         if (status != null && status.identityLearned) {
             overviewVehicleTitleView.setText(status.vehicleName == null || status.vehicleName.isEmpty()
@@ -1599,6 +1793,25 @@ public class MainActivity extends Activity {
                 maintenanceBadge.setVisibility(View.GONE);
             }
         }
+    }
+
+    /** 首页只展示系统冻结/调度停滞证据，用户主动暂停或杀后台不会进入异常卡。 */
+    private void refreshBackgroundHealth(PassiveKeyService.Status status) {
+        if (overviewServiceAnomalyCard == null || overviewServiceAnomalyTitleView == null
+                || overviewServiceAnomalyDetailView == null) return;
+        BackgroundHealthPolicy.Snapshot health = service == null ? null : service.getBackgroundHealth();
+        if (health == null || !health.isAnomaly()
+                || (status != null && !status.serviceEnabled)
+                || !new VehicleIdentityStore(this).isServiceEnabled()) {
+            overviewServiceAnomalyCard.setVisibility(View.GONE);
+            return;
+        }
+        overviewServiceAnomalyTitleView.setText(health.title);
+        overviewServiceAnomalyDetailView.setText(health.detail
+                + "\n点击查看保活设置与处理建议");
+        overviewServiceAnomalyCard.setContentDescription("后台服务异常。" + health.detail
+                + "。点击查看保活设置与处理建议");
+        overviewServiceAnomalyCard.setVisibility(View.VISIBLE);
     }
 
     /** 首页直接读取持久化历史，服务暂未绑定时也能显示上一次运行留下的最近三条记录。 */
@@ -2237,7 +2450,8 @@ public class MainActivity extends Activity {
     /** 主页只显示结论和最需要处理的几项，完整逐项状态在授权引导页。 */
     private String permissionCardText(PermissionAudit.Result audit) {
         StringBuilder text = new StringBuilder(audit.headline())
-                .append("\n").append(audit.summaryLine());
+                .append("\n").append(audit.summaryLine())
+                .append("\n").append(audit.background.shortLine);
         int shown = 0;
         for (PermissionAudit.Row row : audit.rows) {
             if (row.isReady() || shown >= 3) continue;
@@ -2270,11 +2484,15 @@ public class MainActivity extends Activity {
                     "当前：原始%d dBm · 平滑%s dBm · %s\n%s · 来源：%s · 样本年龄%dms",
                     status.rssi, smooth, status.zone, rssiChartView.summary(now),
                     status.source == null || status.source.isEmpty() ? "未知" : status.source,
-                    status.lastSampleAgeMs));
+                    status.lastSampleAgeMs)
+                    + (status.advertisingCadence == null || status.advertisingCadence.isEmpty()
+                    ? "" : "\n" + status.advertisingCadence));
         } else {
             rssiChartView.addGap(now);
             rssiChartSummaryView.setText("当前无新鲜RSSI信号 · " + rssiChartView.summary(now)
-                    + (status == null ? "\n等待服务绑定" : "\n" + status.zone));
+                    + (status == null ? "\n等待服务绑定"
+                    : "\n" + status.zone + (status.advertisingCadence == null
+                    || status.advertisingCadence.isEmpty() ? "" : "\n" + status.advertisingCadence)));
         }
     }
 
@@ -2286,6 +2504,192 @@ public class MainActivity extends Activity {
         manualUnlockButton.setAlpha(enabled ? 1f : 0.4f);
         manualLockButton.setAlpha(enabled ? 1f : 0.4f);
         manualControlView.setText(status == null ? "等待服务绑定，暂不能测试" : status.manualControlMessage);
+    }
+
+    /** 同时刷新链路阶段、广播节奏、控制器能力和两个实验开关。 */
+    private void refreshLatencyUi(PassiveKeyService.Status status) {
+        if (unlockTraceView != null) {
+            unlockTraceView.setText(status == null ? "等待服务绑定" : status.unlockTrace);
+        }
+        if (bluetoothCapabilityView != null) {
+            if (status == null) {
+                bluetoothCapabilityView.setText("等待服务绑定");
+            } else {
+                bluetoothCapabilityView.setText(status.bluetoothCapabilities
+                        + "\n当前匹配：" + status.scanMatchMode
+                        + " · GATT优先级：" + status.gattPriority
+                        + (status.bluetoothCapabilityAdvice.isEmpty()
+                        ? "" : "\n" + status.bluetoothCapabilityAdvice));
+            }
+        }
+        VehicleIdentityStore store = new VehicleIdentityStore(this);
+        if (scanStabilitySwitch != null) {
+            settingSwitches = true;
+            scanStabilitySwitch.setChecked(status != null
+                    ? status.scanStabilityMode : store.isScanStabilityModeEnabled());
+            settingSwitches = false;
+        }
+        if (try2mPhySwitch != null) {
+            settingSwitches = true;
+            try2mPhySwitch.setChecked(status != null
+                    ? status.try2mPhy : store.isTry2mPhyEnabled());
+            settingSwitches = false;
+        }
+    }
+
+    /** 实时测距只影响界面，不改变无感解锁阈值或车控安全门。 */
+    private void toggleRanging() {
+        if (rangingController.isActive()) {
+            stopRanging("用户停止");
+            return;
+        }
+        String address = service != null ? service.getStatus().vehicleAddress : "";
+        if (address == null || address.isEmpty()) {
+            VehicleIdentity identity = new VehicleIdentityStore(this).load();
+            address = identity == null ? "" : identity.address;
+        }
+        if (address == null || address.isEmpty()) {
+            Toast.makeText(this, "先让官方 App 连接一次车辆，完成本车识别后再测距",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!BleRangingController.isSupported(this)) {
+            Toast.makeText(this, BleRangingController.supportSummary(this),
+                    Toast.LENGTH_LONG).show();
+            rangingDetailView.setText(BleRangingController.supportSummary(this));
+            return;
+        }
+        if (!hasRangingPermission()) {
+            rangingDetailView.setText("首次测距需授权「附近设备/测距」权限");
+            requestPermissions(new String[]{Manifest.permission.RANGING},
+                    REQUEST_RANGING_PERMISSION);
+            return;
+        }
+        if (rangingButton != null) rangingButton.setEnabled(false);
+        boolean started = rangingController.start(this, address, new BleRangingController.Listener() {
+            @Override
+            public void onState(boolean active, String message) {
+                handler.post(() -> {
+                    if (rangingButton != null) {
+                        rangingButton.setEnabled(true);
+                        rangingButton.setText(active ? "停止实时测距" : "开始实时测距");
+                    }
+                    if (rangingDetailView != null) rangingDetailView.setText(message);
+                    if (!active && rangingBar != null) rangingBar.setProgress(0);
+                });
+            }
+
+            @Override
+            public void onResult(RangingDisplayPolicy.Input input) {
+                handler.post(() -> {
+                    if (input == null) return;
+                    input.nowMonoMs = android.os.SystemClock.elapsedRealtime();
+                    RangingDisplayPolicy.Result result = RangingDisplayPolicy.evaluate(input);
+                    if (rangingDistanceView != null) rangingDistanceView.setText(result.distanceText);
+                    if (rangingDetailView != null) rangingDetailView.setText(result.detail);
+                    if (rangingBar != null) rangingBar.setProgress(result.progress);
+                });
+            }
+        });
+        if (!started && rangingButton != null) {
+            rangingButton.setEnabled(true);
+            rangingButton.setText("开始实时测距");
+        }
+    }
+
+    private void stopRanging(String reason) {
+        if (rangingController == null) return;
+        boolean wasActive = rangingController.isActive();
+        rangingController.stop();
+        if (!wasActive) return;
+        if (rangingButton != null) rangingButton.setText("开始实时测距");
+        if (rangingBar != null) rangingBar.setProgress(0);
+        if (rangingDetailView != null) rangingDetailView.setText("已停止 · " + reason);
+    }
+
+    /** 显式启动/结束临时广播周期测试；该测试不修改任何永久配置。 */
+    private void toggleBroadcastPeriodProbe() {
+        if (service == null) {
+            Toast.makeText(this, "服务尚未绑定，请稍后重试", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String message;
+        if (service.isBroadcastPeriodProbeActive()) {
+            BroadcastPeriodProbe.Result result = service.finishBroadcastPeriodProbe("user_stopped");
+            message = "测试已结束：" + result.verdict;
+        } else {
+            message = service.startBroadcastPeriodProbe();
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        refreshUi();
+    }
+
+    /** 广播周期测试结果独立刷新，保持实时但不把统计写进主状态文本。 */
+    /** 伴生设备是用户主动确认的系统关联，不是静默权限；解除后立即撤销后台豁免。 */
+    private void manageCompanionAux() {
+        if (android.os.Build.VERSION.SDK_INT < 31) {
+            Toast.makeText(this, "伴生设备关联需要 Android 12 及以上", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!CompanionDeviceSupport.isAssociated(this)) {
+            CompanionDeviceSupport.requestAssociation(this);
+            handler.postDelayed(() -> {
+                CompanionDeviceSupport.refresh(this);
+                refreshUi();
+            }, 800L);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("系统级辅助已关联")
+                .setMessage("已关联车机伴生设备。重新关联可选择另一台车；解除关联会撤销系统后台运行/联网豁免。")
+                .setNegativeButton("解除关联", (dialog, which) -> {
+                    CompanionDeviceSupport.disassociate(this);
+                    refreshUi();
+                })
+                .setNeutralButton("关闭", null)
+                .setPositiveButton("重新关联", (dialog, which) ->
+                        CompanionDeviceSupport.requestAssociation(this))
+                .show();
+    }
+
+    /** 同时显示第二路系统代扫和伴生设备关联状态，不把“已申请”说成“已保证不被杀”。 */
+    private void refreshCompanionAuxUi() {
+        if (companionAuxStatusView == null || companionAuxButton == null) return;
+        StringBuilder value = new StringBuilder();
+        if (service == null) {
+            value.append("系统代扫：等待服务绑定");
+        } else {
+            PassiveKeyService.Status status = service.getStatus();
+            value.append("系统代扫：").append(status.systemAuxScanActive ? "已启动" : "未启动");
+            if (status.lastSystemAuxScanAtWallMs > 0L) {
+                value.append(" · 最近广播 ").append(formatWallTime(status.lastSystemAuxScanAtWallMs));
+            } else {
+                value.append(" · 尚无广播");
+            }
+        }
+        value.append('\n').append(CompanionDeviceSupport.status(this));
+        companionAuxStatusView.setText(value.toString());
+        companionAuxButton.setText(CompanionDeviceSupport.isAssociated(this)
+                ? "管理伴生设备关联" : "关联车机伴生设备");
+    }
+
+    private void refreshBroadcastPeriodProbe() {
+        if (broadcastPeriodStatusView == null || broadcastPeriodButton == null) return;
+        if (service == null) {
+            broadcastPeriodStatusView.setText("尚未测试\n服务绑定后可测试本车广播周期");
+            broadcastPeriodButton.setText("测试本车广播周期 20 秒");
+            broadcastPeriodButton.setEnabled(false);
+            return;
+        }
+        BroadcastPeriodProbe.Result result = service.getBroadcastPeriodResult(
+                android.os.SystemClock.elapsedRealtime());
+        broadcastPeriodStatusView.setText(BroadcastPeriodProbe.displayText(result,
+                service.getBroadcastPeriodTargetFingerprint(),
+                android.os.SystemClock.elapsedRealtime(),
+                BroadcastPeriodProbe.DEFAULT_DURATION_MS));
+        boolean active = service.isBroadcastPeriodProbeActive();
+        broadcastPeriodButton.setText(active ? "提前结束广播周期测试" : "测试本车广播周期 20 秒");
+        broadcastPeriodButton.setEnabled(true);
     }
 
     /** 仅在用户点击时向已绑定服务发起一次测试，并立即展示实际交付结果。 */
@@ -2743,6 +3147,13 @@ public class MainActivity extends Activity {
                 REQUEST_NOTIFICATION_PERMISSION);
     }
 
+    /** Android 16 的 RANGING 是运行时敏感权限；旧系统没有该项。 */
+    private boolean hasRangingPermission() {
+        return Build.VERSION.SDK_INT < 36
+                || checkSelfPermission(Manifest.permission.RANGING)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     /** 判断 Android 13+ 的运行时通知权限是否已授予；旧系统视为已具备。 */
     private boolean hasNotificationRuntimePermission() {
         return Build.VERSION.SDK_INT < 33
@@ -2766,6 +3177,16 @@ public class MainActivity extends Activity {
                     ? "系统通知权限已授予" : "系统通知权限未授予，可稍后在这里补授权",
                     Toast.LENGTH_LONG).show();
             refreshUi();
+        } else if (requestCode == REQUEST_RANGING_PERMISSION) {
+            if (hasRangingPermission()) {
+                toggleRanging();
+            } else {
+                Toast.makeText(this, "未授予测距权限，实时测距不可用",
+                        Toast.LENGTH_LONG).show();
+                if (rangingDetailView != null) {
+                    rangingDetailView.setText("未授予 RANGING 权限，实时测距不可用");
+                }
+            }
         }
     }
 

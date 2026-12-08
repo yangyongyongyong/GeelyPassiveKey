@@ -76,8 +76,8 @@ public class PermissionGuideActivity extends Activity {
                 "读取吉利 / 银河 / 领克 / 几何蓝牙钥匙的连接状态，并复用官方通知里的解锁/上锁按钮。",
                 "设置 → 特殊应用权限 → 通知使用权 → 吉利无感钥匙通知桥接",
                 R.drawable.ic_permission_listener),
-        BATTERY("电池白名单",
-                "锁屏后减少被省电策略冻结、断网或清理的概率。",
+        BATTERY("电池与后台限制",
+                "除了电池白名单，还要确认应用待机分组、后台限制和 Low Power Standby。",
                 "设置 → 电池 → 后台耗电管理 → 吉利无感钥匙",
                 R.drawable.ic_permission_battery),
         VENDOR_BACKGROUND("厂商后台与自启动",
@@ -417,6 +417,13 @@ public class PermissionGuideActivity extends Activity {
                         "Android 只允许有限次权限弹窗。若已经拒绝过，请从应用通知设置页手动开启。",
                         COLOR_CARD_SOFT, COLOR_TEXT));
             }
+        } else if (step == GuideStep.BATTERY) {
+            BackgroundRestrictionPolicy.Result background = result.background;
+            content.addView(infoCard(background.headline, background.detail,
+                    background.needsAction() ? COLOR_RED_SOFT
+                            : background.needsManualCheck() ? COLOR_AMBER_SOFT : COLOR_GREEN_SOFT,
+                    background.needsAction() ? COLOR_RED
+                            : background.needsManualCheck() ? COLOR_AMBER : COLOR_GREEN));
         } else if (step == GuideStep.VENDOR_BACKGROUND) {
             content.addView(infoCard("vivo / OriginOS",
                     "需要确认两处：后台高耗电允许，自启动允许。不同系统版本入口名称可能略有差异。\n\n"

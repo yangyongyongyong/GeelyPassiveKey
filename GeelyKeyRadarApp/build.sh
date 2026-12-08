@@ -123,6 +123,16 @@ javac -source 11 -target 11 -d "$TEST_DIR" \
     "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticCounters.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticSnapshotWindow.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticLogStore.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/BackgroundHealthPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/BroadcastPeriodProbe.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/DailyActivePolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/CompanionAuxPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/UnlockTrace.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/ProcessStateSummaryCodec.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/BackgroundRestrictionPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/BluetoothCapabilityPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/SignalCadenceTracker.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/RangingDisplayPolicy.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/RecentControlHistory.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/VehicleLearningState.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/VehicleBeacon.java" \
@@ -156,7 +166,7 @@ javac -source 11 -target 11 -d "$TEST_DIR" \
     "$APP_DIR/src/com/luca/geelykeyradar/UpdatePolicy.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/LogUploadPolicy.java" \
     "$APP_DIR/tests/com/luca/geelykeyradar/"*Test.java
-for TEST_CLASS in PassiveKeyLogicTest RssiPipelineTest RssiChartSeriesTest GattAuthFrameParserTest AuthObserverPolicyTest PendingControlTest NotificationEpochTest RotatingFileLogTest DiagnosticsTest RecentControlHistoryTest CompatibilityAdDecoderTest VehicleLearningStateTest OfficialBrandPolicyTest NotificationTextParserTest NotificationCandidatePolicyTest NotificationKeepAliveGuideTest PowerSavePolicyTest FirstConnectFlowTest VehicleIdentityTest VehicleGarageTest VehicleTargetSelectorTest VehicleWakeGateTest ConnectedPeerSelectorTest VehicleScanPolicyTest ScanHealthPolicyTest ScanFailurePolicyTest InteractiveWakePolicyTest NotificationRecoveryPolicyTest UnlockRecoveryPolicyTest NotificationTransportPolicyTest OfficialReadyGateTest WidgetTokenPolicyTest WidgetRemoteViewsSpecTest LockDeliveryPolicyTest ThresholdSettingsFormTest VehicleParamCodecTest PermissionAuditTest UpdatePolicyTest LiveActivityTest LogUploadPolicyTest; do
+for TEST_CLASS in PassiveKeyLogicTest RssiPipelineTest RssiChartSeriesTest GattAuthFrameParserTest AuthObserverPolicyTest PendingControlTest NotificationEpochTest RotatingFileLogTest DiagnosticsTest BackgroundHealthPolicyTest BroadcastPeriodProbeTest DailyActivePolicyTest CompanionAuxPolicyTest UnlockTraceTest ProcessStateSummaryCodecTest BackgroundRestrictionPolicyTest BluetoothCapabilityPolicyTest SignalCadenceTrackerTest RangingDisplayPolicyTest RecentControlHistoryTest CompatibilityAdDecoderTest VehicleLearningStateTest OfficialBrandPolicyTest NotificationTextParserTest NotificationCandidatePolicyTest NotificationKeepAliveGuideTest PowerSavePolicyTest FirstConnectFlowTest VehicleIdentityTest VehicleGarageTest VehicleTargetSelectorTest VehicleWakeGateTest ConnectedPeerSelectorTest VehicleScanPolicyTest ScanHealthPolicyTest ScanFailurePolicyTest InteractiveWakePolicyTest NotificationRecoveryPolicyTest UnlockRecoveryPolicyTest NotificationTransportPolicyTest OfficialReadyGateTest WidgetTokenPolicyTest WidgetRemoteViewsSpecTest LockDeliveryPolicyTest ThresholdSettingsFormTest VehicleParamCodecTest PermissionAuditTest UpdatePolicyTest LiveActivityTest LogUploadPolicyTest; do
     java -ea -cp "$TEST_DIR" "com.luca.geelykeyradar.$TEST_CLASS"
 done
 

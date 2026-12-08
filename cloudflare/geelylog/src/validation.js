@@ -78,6 +78,40 @@ export function safeArchiveName(value) {
   return name.toLowerCase().endsWith('.zip') ? name : 'GeelyPassiveKey-logs.zip';
 }
 
+/**
+ * 日活心跳只接受匿名设备UID、版本、系统/机型与UTC日期。
+ * 不接收日志正文、VIN、蓝牙地址、通知内容或账号字段。
+ */
+export function normalizeHeartbeatPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('JSON object is required');
+  if (raw.schema !== 1) throw new Error('unsupported schema');
+  const installId = sanitizeText(raw.installId, 64);
+  if (!validInstallId(installId)) throw new Error('installId is invalid');
+  const deviceUid = sanitizeText(raw.deviceUid, 32);
+  if (!validDeviceUid(deviceUid)) throw new Error('deviceUid is invalid');
+  const appVersion = sanitizeText(raw.appVersion, 40);
+  const versionCode = Number(raw.versionCode);
+  if (!appVersion || appVersion === 'unknown'
+      || !Number.isSafeInteger(versionCode) || versionCode <= 0) {
+    throw new Error('appVersion and versionCode are required');
+  }
+  const checkedAtMs = Number(raw.checkedAtMs);
+  const safeCheckedAt = Number.isSafeInteger(checkedAtMs) && checkedAtMs > 0
+    ? checkedAtMs : Date.now();
+  const day = new Date(safeCheckedAt).toISOString().slice(0, 10);
+  return {
+    installId,
+    deviceUid,
+    appVersion,
+    versionCode,
+    androidRelease: sanitizeText(raw.androidRelease, 20) || 'unknown',
+    brand: sanitizeText(raw.brand, 40) || 'unknown',
+    model: sanitizeText(raw.model, 60) || 'unknown',
+    checkedAtMs: safeCheckedAt,
+    day
+  };
+}
+
 export function normalizeLogPayload(raw, maxArchiveBytes = MAX_ARCHIVE_BYTES) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('JSON object is required');
   if (raw.schema !== 1) throw new Error('unsupported schema');

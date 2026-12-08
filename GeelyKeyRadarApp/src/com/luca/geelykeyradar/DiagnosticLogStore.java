@@ -34,6 +34,7 @@ final class DiagnosticLogStore {
     static final int DETAIL_FILES = 6;
     static final int MAX_UI_LINES = 10;
     static final String ACTION_SNAPSHOT_DIR = "action-snapshots";
+    static final long RECENT_ACTION_ZIP_BUDGET_BYTES = 900_000L;
 
     private final File directory;
     private final File actionSnapshotDirectory;
@@ -163,9 +164,25 @@ final class DiagnosticLogStore {
         return export(destination, snapshot, wallMs, monoMs, java.util.Collections.emptyMap());
     }
 
+    /** 显式控制附件：完整日志导出可关闭最近动作历史，兼容抓取默认附带。 */
+    Future<File> export(File destination, String snapshot, long wallMs, long monoMs,
+                        boolean includeRecentActionSnapshots) {
+        return export(destination, snapshot, wallMs, monoMs,
+                java.util.Collections.emptyMap(), includeRecentActionSnapshots);
+    }
+
     /** 在固定诊断文件之外加入显式采集附件；附件只允许兼容性抓取白名单名称。 */
     Future<File> export(File destination, String snapshot, long wallMs, long monoMs,
                         Map<String, String> extraTexts) {
+        return export(destination, snapshot, wallMs, monoMs, extraTexts, true);
+    }
+
+    /**
+     * 普通诊断导出会附带最近三次动作快照；提取动作快照时关闭该附带项，
+     * 避免内层ZIP再次嵌套动作历史。其他手动完整导出仍沿用默认附带行为。
+     */
+    Future<File> export(File destination, String snapshot, long wallMs, long monoMs,
+                        Map<String, String> extraTexts, boolean includeRecentActionSnapshots) {
         if (!exportBusy.compareAndSet(false, true)) throw new IllegalStateException("已有日志导出进行中");
         try {
             Map<String, String> extras = extraTexts == null
@@ -177,8 +194,21 @@ final class DiagnosticLogStore {
                         addText(zip, "build_info.txt", "schema=1 package=com.luca.geelykeyradar"
                                 + " app_version=" + appVersion + "\n"
                                 + "version_source=PackageManager\n");
+                        File[] recentActions = includeRecentActionSnapshots
+                                ? recentActionSnapshots(DiagnosticSnapshotWindow.UPLOAD_RECENT_FILES)
+                                : new File[0];
+                        int recentActionCount = 0;
+                        long recentActionBytes = 0L;
+                        for (File action : recentActions) {
+                            if (!action.isFile() || action.length() == 0L) continue;
+                            if (recentActionBytes + action.length() > RECENT_ACTION_ZIP_BUDGET_BYTES) continue;
+                            recentActionCount++;
+                            recentActionBytes += action.length();
+                        }
                         addText(zip, "summary.txt", "schema=3 app_version=" + appVersion
                                 + " exported_wall_ms=" + wallMs + " exported_mono_ms=" + monoMs
+                                + " recent_action_snapshots=" + recentActionCount
+                                + " recent_action_limit=" + DiagnosticSnapshotWindow.UPLOAD_RECENT_FILES
                                 + "\n" + triggerConfigSummary(snapshot, wallMs)
                                 + "sid=" + session + " pid=" + pid + "\n" + health() + "\n" + sanitizeLines(snapshot));
                         addText(zip, "README.txt", "银河无感钥匙诊断包 · app=" + appVersion + "\n"
@@ -187,11 +217,25 @@ final class DiagnosticLogStore {
                                 + "用 sid + trace_run + req_id 关联请求；SERVICE_BEGIN 的 previous_clean_stop=false 不能单独证明崩溃。\n"
                                 + "计数是累计(+本窗口新增)，dropped/io_errors 非零说明日志可能丢失；轮转不保证保留全部历史。\n"
                                 + "SENT 是交给银河，不是车锁执行回执；UNKNOWN 不能算成功或失败。\n"
+                                + "recent-actions/ 目录最多附带最近三次解闭锁动作的独立ZIP，便于事后上报前三次现场。\n"
                                 + "普通诊断日志中的蓝牙地址/车辆名称已替换为本机指纹。\n"
                                 + (extras.isEmpty() ? "" : "compatibility_capture.txt 是用户主动兼容上报时采集的原始 BLE 数据，"
                                 + "刻意保留地址、名称、广播字节、厂商数据、UUID 与当前可见 GATT 信息。\n"));
                         addLogs(zip, "events.log", "passive_key.log", EVENT_FILES, EVENT_BYTES);
                         addLogs(zip, "diagnostic.log", "passive_key_diagnostic.log", DETAIL_FILES, DETAIL_BYTES);
+                        long actionBytes = 0L;
+                        for (File action : recentActions) {
+                            if (!action.isFile() || action.length() == 0L) {
+                                ioErrors.incrementAndGet();
+                                continue;
+                            }
+                            if (actionBytes + action.length() > RECENT_ACTION_ZIP_BUDGET_BYTES) {
+                                ioErrors.incrementAndGet();
+                                continue;
+                            }
+                            addFile(zip, "recent-actions/" + action.getName(), action);
+                            actionBytes += action.length();
+                        }
                         for (Map.Entry<String, String> entry : extras.entrySet()) {
                             String name = entry.getKey();
                             if (!safeExtraName(name)) throw new IllegalArgumentException("不允许的日志附件名称");
@@ -288,6 +332,23 @@ final class DiagnosticLogStore {
         return "unavailable";
     }
 
+    /** 按文件时间倒序返回最近的合法动作ZIP；普通上报只读取，不修改留存。 */
+    private File[] recentActionSnapshots(int limit) {
+        File[] files = actionSnapshotDirectory.listFiles((dir, name) ->
+                name.matches("GeelyPassiveKey-action-[A-Za-z0-9_-]+-\\d{8}-\\d{6}-\\d{3}\\.zip"));
+        if (files == null) return new File[0];
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified)
+                .thenComparing(File::getName).reversed());
+        int accepted = 0;
+        File[] result = new File[Math.min(limit, files.length)];
+        for (File file : files) {
+            if (accepted >= limit) break;
+            if (!file.isFile() || file.length() == 0L) continue;
+            result[accepted++] = file;
+        }
+        return accepted == result.length ? result : Arrays.copyOf(result, accepted);
+    }
+
     /** 只保留最近100个动作ZIP；按最后修改时间排序，删除最老文件。 */
     private void pruneActionSnapshots() {
         File[] files = actionSnapshotDirectory.listFiles((dir, name) ->
@@ -314,31 +375,39 @@ final class DiagnosticLogStore {
 
     /** 导出全部动作快照为一个ZIP，仅用于手动排查；不改变100个快照留存。 */
     Future<File> exportActionSnapshots(File destination, String snapshot, long wallMs, long monoMs) {
-        return writer.submit(() -> {
-            File[] files = actionSnapshotDirectory.listFiles((dir, name) ->
-                    name.startsWith("GeelyPassiveKey-action-") && name.endsWith(".zip"));
-            if (files == null) files = new File[0];
-            Arrays.sort(files, Comparator.comparingLong(File::lastModified)
-                    .thenComparing(File::getName));
-            try (OutputStream output = new FileOutputStream(destination);
-                 ZipOutputStream zip = new ZipOutputStream(output)) {
-                addText(zip, "build_info.txt", "schema=1 package=com.luca.geelykeyradar"
-                        + " app_version=" + appVersion + "\nversion_source=PackageManager\n");
-                addText(zip, "summary.txt", "schema=3 app_version=" + appVersion
-                        + " snapshot_type=ACTION_HISTORY"
-                        + " exported_wall_ms=" + wallMs + " exported_mono_ms=" + monoMs
-                        + " count=" + files.length + " max_files=" + DiagnosticSnapshotWindow.MAX_FILES
-                        + "\n" + health() + "\n" + sanitizeLines(snapshot));
-                addText(zip, "README.txt", "银河无感钥匙动作快照合集\n"
-                        + "每个内层 ZIP 对应一次解锁或上锁动作前最近三分钟。\n"
-                        + "最多保留100个；本导出只读取现存快照，不创建或删除快照。\n");
-                for (File file : files) addFile(zip, "action-snapshots/" + file.getName(), file);
-            } catch (Exception error) {
-                if (destination.exists()) destination.delete();
-                throw error;
-            }
-            return destination;
-        });
+        if (!exportBusy.compareAndSet(false, true)) throw new IllegalStateException("已有日志导出进行中");
+        try {
+            return writer.submit(() -> {
+                File[] files = actionSnapshotDirectory.listFiles((dir, name) ->
+                        name.startsWith("GeelyPassiveKey-action-") && name.endsWith(".zip"));
+                if (files == null) files = new File[0];
+                Arrays.sort(files, Comparator.comparingLong(File::lastModified)
+                        .thenComparing(File::getName));
+                try (OutputStream output = new FileOutputStream(destination);
+                     ZipOutputStream zip = new ZipOutputStream(output)) {
+                    addText(zip, "build_info.txt", "schema=1 package=com.luca.geelykeyradar"
+                            + " app_version=" + appVersion + "\nversion_source=PackageManager\n");
+                    addText(zip, "summary.txt", "schema=3 app_version=" + appVersion
+                            + " snapshot_type=ACTION_HISTORY"
+                            + " exported_wall_ms=" + wallMs + " exported_mono_ms=" + monoMs
+                            + " count=" + files.length + " max_files=" + DiagnosticSnapshotWindow.MAX_FILES
+                            + "\n" + health() + "\n" + sanitizeLines(snapshot));
+                    addText(zip, "README.txt", "银河无感钥匙动作快照合集\n"
+                            + "每个内层 ZIP 对应一次解锁或上锁动作前最近三分钟。\n"
+                            + "最多保留100个；本导出只读取现存快照，不创建或删除快照。\n");
+                    for (File file : files) addFile(zip, "action-snapshots/" + file.getName(), file);
+                } catch (Exception error) {
+                    if (destination.exists()) destination.delete();
+                    throw error;
+                } finally {
+                    exportBusy.set(false);
+                }
+                return destination;
+            });
+        } catch (RuntimeException rejected) {
+            exportBusy.set(false);
+            throw rejected;
+        }
     }
 
     /** 仅合并窗口内的时间戳行；续行跟随上一条已接纳日志。 */

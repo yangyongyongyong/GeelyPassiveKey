@@ -11,6 +11,9 @@
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+    <uses-feature
+        android:name="android.software.companion_device_setup"
+        android:required="false" />
 
     <!-- Android 11 及以下 -->
     <uses-permission
@@ -28,6 +31,8 @@
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Android 16 实时测距（RangingManager）；旧系统只做运行时分支。 -->
+    <uses-permission android:name="android.permission.RANGING" />
 
     <!-- 常驻前台服务与息屏保活 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -41,6 +46,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 12+ 伴生设备后台运行/联网豁免；Android 13+ 观察车机出现 -->
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_USE_DATA_IN_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
 
     <queries>
         <package android:name="com.geelygalaxy.customer" />
@@ -130,6 +140,35 @@
             android:name=".ServiceWatchdogReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <receiver
+            android:name=".SystemScanReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- 由伴生设备关联后在 Android 12+ 动态启用，旧系统不会加载该类。 -->
+        <service
+            android:name=".VehicleCompanionService"
+            android:enabled="false"
+            android:exported="true"
+            android:label="车机伴生设备服务"
+            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
+            <intent-filter>
+                <action android:name="android.companion.CompanionDeviceService" />
+            </intent-filter>
+        </service>
+
+        <!-- Android 16 独立类：只有 API 36 才启用，避免旧系统解析新回调。 -->
+        <service
+            android:name=".VehicleCompanionService36"
+            android:enabled="false"
+            android:exported="true"
+            android:label="车机伴生设备服务（Android 16）"
+            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
+            <intent-filter>
+                <action android:name="android.companion.CompanionDeviceService" />
+            </intent-filter>
+        </service>
 
     </application>
 </manifest>

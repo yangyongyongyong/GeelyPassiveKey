@@ -3,6 +3,7 @@ import {
   bearerToken,
   errorResponse,
   jsonResponse,
+  normalizeHeartbeatPayload,
   normalizeLogPayload,
   sanitizeText,
   sha256Hex,
@@ -25,7 +26,8 @@ export default {
           ok: true,
           service: 'geelypassivekey-log',
           health: '/v1/health',
-          upload: 'POST /v1/logs'
+          upload: 'POST /v1/logs',
+          heartbeat: 'POST /v1/heartbeat'
         }, 200, CORS_HEADERS);
       }
       if (request.method === 'GET' && url.pathname === '/v1/health') {
@@ -33,6 +35,7 @@ export default {
         return jsonResponse({ ok: true, service: 'geelypassivekey-log', records: Number(row?.count || 0) }, 200, CORS_HEADERS);
       }
       if (request.method === 'POST' && url.pathname === '/v1/logs') return uploadLog(request, env);
+      if (request.method === 'POST' && url.pathname === '/v1/heartbeat') return recordHeartbeat(request, env);
       if (url.pathname.startsWith('/api/')) return adminApi(request, env, url);
       return errorResponse('NOT_FOUND', 'Route not found', 404);
     } catch (error) {
@@ -46,13 +49,91 @@ export default {
     const cutoff = Date.now() - retentionDays * 86_400_000;
     const oldLogs = await env.DB.prepare('DELETE FROM log_uploads WHERE created_at < ?').bind(cutoff).run();
     const rateCutoff = utcDay(Date.now() - 14 * 86_400_000);
+    const activeCutoff = utcDay(Date.now() - 400 * 86_400_000);
     await env.DB.batch([
       env.DB.prepare('DELETE FROM device_upload_rates WHERE day < ?').bind(rateCutoff),
-      env.DB.prepare('DELETE FROM ip_upload_rates WHERE day < ?').bind(rateCutoff)
+      env.DB.prepare('DELETE FROM ip_upload_rates WHERE day < ?').bind(rateCutoff),
+      env.DB.prepare('DELETE FROM daily_active_devices WHERE day < ?').bind(activeCutoff)
     ]);
-    console.log('retention_cleanup', { deleted_logs: oldLogs.meta?.changes || 0, retention_days: retentionDays });
+    console.log('retention_cleanup', {
+      deleted_logs: oldLogs.meta?.changes || 0,
+      retention_days: retentionDays,
+      active_detail_days: 400
+    });
   }
 };
+
+/**
+ * 每日活跃心跳：同一UTC日同一匿名设备UID只保留一条。
+ * 先用INSERT OR IGNORE保证重复请求不会放大日活，再只更新最近一次版本信息。
+ */
+async function recordHeartbeat(request, env) {
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.startsWith('application/json')) {
+    return errorResponse('UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json', 415);
+  }
+  const bodyText = await request.text();
+  if (new TextEncoder().encode(bodyText).length > 16_384) {
+    return errorResponse('BODY_TOO_LARGE', 'Heartbeat body is too large', 413);
+  }
+  let raw;
+  try {
+    raw = JSON.parse(bodyText);
+  } catch {
+    return errorResponse('INVALID_JSON', 'Request body must be JSON');
+  }
+  let payload;
+  try {
+    payload = normalizeHeartbeatPayload(raw);
+  } catch (error) {
+    return errorResponse('INVALID_HEARTBEAT', error instanceof Error ? error.message : 'Invalid heartbeat');
+  }
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT OR IGNORE INTO daily_active_devices (
+        day, device_uid, first_seen_at, last_seen_at, app_version, version_code,
+        android_release, brand, model
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      payload.day,
+      payload.deviceUid,
+      now,
+      now,
+      payload.appVersion,
+      payload.versionCode,
+      payload.androidRelease,
+      payload.brand,
+      payload.model
+    ),
+    env.DB.prepare(`
+      UPDATE daily_active_devices
+      SET last_seen_at = ?, app_version = ?, version_code = ?,
+          android_release = ?, brand = ?, model = ?
+      WHERE day = ? AND device_uid = ?
+    `).bind(
+      now,
+      payload.appVersion,
+      payload.versionCode,
+      payload.androidRelease,
+      payload.brand,
+      payload.model,
+      payload.day,
+      payload.deviceUid
+    )
+  ]);
+  console.log('daily_active_heartbeat', {
+    day: payload.day,
+    device_uid: payload.deviceUid,
+    version: payload.appVersion,
+    country: sanitizeText(request.cf?.country, 8)
+  });
+  return jsonResponse({
+    ok: true,
+    day: payload.day,
+    deviceUid: payload.deviceUid
+  }, 200, CORS_HEADERS);
+}
 
 async function uploadLog(request, env) {
   const contentType = (request.headers.get('content-type') || '').toLowerCase();
@@ -199,6 +280,42 @@ async function adminApi(request, env, url) {
           LIMIT ?
         `).bind(limit).all();
     return jsonResponse({ ok: true, logs: (rows.results || []).map(adminRow) }, 200, CORS_HEADERS);
+  }
+  if (request.method === 'GET' && url.pathname === '/api/active-users') {
+    const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days') || 30)));
+    const since = Date.now() - days * 86_400_000;
+    const sinceDay = utcDay(since);
+    const today = utcDay(Date.now());
+    const yesterday = utcDay(Date.now() - 86_400_000);
+    const week = utcDay(Date.now() - 6 * 86_400_000);
+    const [todayRow, yesterdayRow, weekRow, dailyRows] = await env.DB.batch([
+      env.DB.prepare('SELECT COUNT(*) AS count FROM daily_active_devices WHERE day = ?').bind(today),
+      env.DB.prepare('SELECT COUNT(*) AS count FROM daily_active_devices WHERE day = ?').bind(yesterday),
+      env.DB.prepare('SELECT COUNT(DISTINCT device_uid) AS count FROM daily_active_devices WHERE day >= ?')
+        .bind(week),
+      env.DB.prepare(`
+        SELECT day, COUNT(*) AS count
+        FROM daily_active_devices
+        WHERE day >= ?
+        GROUP BY day
+        ORDER BY day ASC
+      `).bind(sinceDay)
+    ]);
+    const daily = (dailyRows.results || []).map((row) => ({
+      day: row.day,
+      activeUsers: Number(row.count || 0)
+    }));
+    const total = daily.reduce((sum, item) => sum + item.activeUsers, 0);
+    return jsonResponse({
+      ok: true,
+      today,
+      todayActiveUsers: Number(todayRow?.results?.[0]?.count || 0),
+      yesterdayActiveUsers: Number(yesterdayRow?.results?.[0]?.count || 0),
+      last7DaysActiveUsers: Number(weekRow?.results?.[0]?.count || 0),
+      rangeDays: days,
+      rangeAverageActiveUsers: daily.length === 0 ? 0 : Math.round(total / daily.length),
+      daily
+    }, 200, CORS_HEADERS);
   }
   if (request.method === 'GET' && url.pathname === '/api/stats') {
     const row = await env.DB.prepare(`

@@ -33,8 +33,8 @@ final class PermissionAudit {
                 "扫描、判定和自动解闭锁的总开关"),
         GEELY_APP(Priority.REQUIRED, "官方 App（吉利 / 银河 / 领克 / 几何）",
                 "钥匙凭证、鉴权和车控按钮都在同空间官方 App 内（鸿蒙须装在同一容器）"),
-        BATTERY(Priority.RECOMMENDED, "电池白名单",
-                "锁屏后减少被省电策略冻结或清理"),
+        BATTERY(Priority.RECOMMENDED, "电池与后台限制",
+                "电池白名单、待机分组、后台限制和 Low Power Standby"),
         VENDOR_BACKGROUND(Priority.RECOMMENDED, "厂商后台与自启动",
                 "OriginOS 的后台高耗电和自启动需要人工确认");
 
@@ -72,6 +72,12 @@ final class PermissionAudit {
         boolean serviceEnabled;
         boolean serviceRunning;
         boolean batteryWhitelisted;
+        boolean backgroundRestricted;
+        int appStandbyBucket = BackgroundRestrictionPolicy.BUCKET_WORKING_SET;
+        boolean lowPowerStandbyEnabled;
+        boolean lowPowerStandbyExempt = true;
+        boolean powerSaveMode;
+        boolean deviceIdleMode;
         boolean vendorBackgroundConfirmed;
     }
 
@@ -119,10 +125,12 @@ final class PermissionAudit {
         final int recommendedTotal;
         final Row nextRequired;
         final Row nextRecommended;
+        final BackgroundRestrictionPolicy.Result background;
 
         Result(List<Row> rows, int requiredReady, int requiredTotal,
                int recommendedReady, int recommendedTotal,
-               Row nextRequired, Row nextRecommended) {
+               Row nextRequired, Row nextRecommended,
+               BackgroundRestrictionPolicy.Result background) {
             this.rows = Collections.unmodifiableList(rows);
             this.requiredReady = requiredReady;
             this.requiredTotal = requiredTotal;
@@ -130,6 +138,7 @@ final class PermissionAudit {
             this.recommendedTotal = recommendedTotal;
             this.nextRequired = nextRequired;
             this.nextRecommended = nextRecommended;
+            this.background = background;
         }
 
         Row row(Item item) {
@@ -198,8 +207,19 @@ final class PermissionAudit {
                 value.serviceEnabled && value.serviceRunning ? State.READY : State.ACTION_REQUIRED));
         rows.add(new Row(Item.GEELY_APP,
                 value.geelyInstalled ? State.READY : State.ACTION_REQUIRED));
-        rows.add(new Row(Item.BATTERY,
-                value.batteryWhitelisted ? State.READY : State.ACTION_REQUIRED));
+        BackgroundRestrictionPolicy.Input backgroundInput = new BackgroundRestrictionPolicy.Input();
+        backgroundInput.batteryWhitelisted = value.batteryWhitelisted;
+        backgroundInput.appStandbyBucket = value.appStandbyBucket;
+        backgroundInput.backgroundRestricted = value.backgroundRestricted;
+        backgroundInput.lowPowerStandbyEnabled = value.lowPowerStandbyEnabled;
+        backgroundInput.lowPowerStandbyExempt = value.lowPowerStandbyExempt;
+        backgroundInput.powerSaveMode = value.powerSaveMode;
+        backgroundInput.deviceIdleMode = value.deviceIdleMode;
+        BackgroundRestrictionPolicy.Result background =
+                BackgroundRestrictionPolicy.evaluate(backgroundInput);
+        State batteryState = background.needsAction() ? State.ACTION_REQUIRED
+                : background.needsManualCheck() ? State.MANUAL : State.READY;
+        rows.add(new Row(Item.BATTERY, batteryState));
         rows.add(new Row(Item.VENDOR_BACKGROUND,
                 value.vendorBackgroundConfirmed ? State.READY : State.MANUAL));
 
@@ -221,6 +241,6 @@ final class PermissionAudit {
             }
         }
         return new Result(rows, requiredReady, requiredTotal, recommendedReady,
-                recommendedTotal, nextRequired, nextRecommended);
+                recommendedTotal, nextRequired, nextRecommended, background);
     }
 }

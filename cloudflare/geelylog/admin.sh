@@ -17,6 +17,12 @@ case "$command" in
       -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/stats"
     printf '\n'
     ;;
+  active)
+    days="${2:-30}"
+    curl -fsS --max-time 30 -A 'GeelyPassiveKey-admin' \
+      -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/active-users?days=$days"
+    printf '\n'
+    ;;
   list)
     limit="${2:-30}"
     uid="${3:-}"
@@ -43,7 +49,7 @@ case "$command" in
     printf '\n'
     ;;
   *)
-    echo "用法: admin.sh {stats|list [limit] [UID]|download <id> [out.zip]|delete <id>}" >&2
+    echo "用法: admin.sh {stats|active [days]|list [limit] [UID]|download <id> [out.zip]|delete <id>}" >&2
     exit 1
     ;;
 esac

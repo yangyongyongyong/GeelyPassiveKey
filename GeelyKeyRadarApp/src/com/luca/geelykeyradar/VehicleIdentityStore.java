@@ -41,6 +41,8 @@ final class VehicleIdentityStore {
     private static final String KEY_WIDGET_FALLBACK_ENABLED = "widget_fallback_enabled";
     private static final String KEY_POWER_SAVE_ENABLED = "power_save_mode_enabled";
     private static final String KEY_UNLOCK_ON_OFFICIAL_CONNECT = "unlock_on_official_connect";
+    private static final String KEY_SCAN_STABILITY_MODE = "scan_stability_mode";
+    private static final String KEY_TRY_2M_PHY = "try_2m_phy";
     private static final String KEY_ONBOARDING_COMPLETED = "first_connect_onboarding_completed";
     private static final String KEY_ONBOARDING_DISMISSED = "first_connect_onboarding_dismissed";
 
@@ -447,6 +449,24 @@ final class VehicleIdentityStore {
     /** 保存官方小组件备用控制开关，不改变四项触发参数。 */
     void setWidgetFallbackEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_WIDGET_FALLBACK_ENABLED, enabled).apply();
+    }
+
+    /** 车多时使用 STICKY 匹配，默认关闭，仅用于 A/B。 */
+    boolean isScanStabilityModeEnabled() {
+        return prefs.getBoolean(KEY_SCAN_STABILITY_MODE, false);
+    }
+
+    void setScanStabilityModeEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SCAN_STABILITY_MODE, enabled).apply();
+    }
+
+    /** 连接后尝试 2M PHY，默认关闭，失败时控制器会保持 1M。 */
+    boolean isTry2mPhyEnabled() {
+        return prefs.getBoolean(KEY_TRY_2M_PHY, false);
+    }
+
+    void setTry2mPhyEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_TRY_2M_PHY, enabled).apply();
     }
 
     /** 同步持久化四项触发参数，不改变车辆身份或自动动作开关。 */

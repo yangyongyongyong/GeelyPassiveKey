@@ -7,6 +7,7 @@ public final class PermissionAuditTest {
         listenerNeedsGraceThenAction();
         oldAndroidNotificationPermissionIsReady();
         requiredOrderAndCountsAreStable();
+        batteryRowIncludesBackgroundRestrictions();
         System.out.println("PermissionAuditTest passed");
     }
 
@@ -75,6 +76,21 @@ public final class PermissionAuditTest {
                 "引导顺序应先蓝牙权限");
         check(result.rows.size() == 8, "八项检查必须保持稳定顺序与数量");
         check(result.summaryLine().contains("必要项 3/6"), "摘要必须来自实际评估结果");
+    }
+
+    private static void batteryRowIncludesBackgroundRestrictions() {
+        PermissionAudit.Input input = readyInput();
+        input.backgroundRestricted = true;
+        PermissionAudit.Result restricted = PermissionAudit.evaluate(input);
+        check(restricted.row(PermissionAudit.Item.BATTERY).state
+                        == PermissionAudit.State.ACTION_REQUIRED,
+                "系统后台限制不能因电池白名单已加而显示就绪");
+        check(restricted.background.needsAction(), "结果应携带后台限制详情");
+        input = readyInput();
+        input.appStandbyBucket = BackgroundRestrictionPolicy.BUCKET_RARE;
+        check(PermissionAudit.evaluate(input).row(PermissionAudit.Item.BATTERY).state
+                        == PermissionAudit.State.MANUAL,
+                "RARE待机分组应提示人工确认");
     }
 
     private static void check(boolean condition, String message) {
