@@ -201,6 +201,11 @@ final class DiagnosticLog {
         }
 
         boolean isUserInitiated() {
+            // ColorOS 电池管理强停会伪装成 USER_REQUESTED；厂商说明优先于通用原因码。
+            if (OppoBackgroundPolicy.classifyExit(reasonCode, description)
+                    != OppoBackgroundPolicy.ExitKind.NONE) {
+                return false;
+            }
             return BackgroundHealthPolicy.isUserInitiatedExit(reasonCode);
         }
     }

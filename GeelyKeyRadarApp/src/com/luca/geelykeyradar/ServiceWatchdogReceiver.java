@@ -16,8 +16,14 @@ public final class ServiceWatchdogReceiver extends BroadcastReceiver {
     private static final int REQUEST_CODE = 0x5757;
     private static final long INTERVAL_MS = 2 * 60 * 1000L;
 
-    /** 安排下一次检查；重复调用会覆盖旧闹钟。 */
+    /** 安排下一次检查；ColorOS 额外注册周期 Job，其他机型仍只用闹钟。 */
     static void schedule(Context context) {
+        scheduleAlarmOnly(context);
+        WatchdogJobService.schedule(context);
+    }
+
+    /** 只恢复 AlarmManager 闹钟；JobService 内调用，避免在执行中重排自身。 */
+    static void scheduleAlarmOnly(Context context) {
         if (context == null) return;
         try {
             AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
@@ -35,6 +41,7 @@ public final class ServiceWatchdogReceiver extends BroadcastReceiver {
     /** 用户关闭无感进出总开关时停止看门狗，避免无意义唤醒。 */
     static void cancel(Context context) {
         if (context == null) return;
+        WatchdogJobService.cancel(context);
         try {
             AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             if (alarmManager != null) alarmManager.cancel(pendingIntent(context));

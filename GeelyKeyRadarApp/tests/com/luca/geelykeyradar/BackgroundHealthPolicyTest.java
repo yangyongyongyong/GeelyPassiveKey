@@ -8,6 +8,7 @@ public final class BackgroundHealthPolicyTest {
         longGapDuringActiveScanAlertsFreeze();
         officialConnectedAndBluetoothOffAreNotFreeze();
         processFreezerAlertsButUserExitDoesNot();
+        oppoKillAlertsButUserForceStopDoesNot();
         System.out.println("BackgroundHealthPolicyTest passed");
     }
 
@@ -69,7 +70,7 @@ public final class BackgroundHealthPolicyTest {
     private static void processFreezerAlertsButUserExitDoesNot() {
         BackgroundHealthPolicy.Input input = activeScan();
         input.previousSystemFreeze = true;
-        input.previousSystemFreezeAtWallMs = 1_000_000L;
+        input.previousExitAtWallMs = 1_000_000L;
         input.nowWallMs = 2_000_000L;
         input.previousExitStage = "GATT_CONNECTED";
         input.previousExitStageAgeMs = 125_000L;
@@ -84,7 +85,7 @@ public final class BackgroundHealthPolicyTest {
         check(BackgroundHealthPolicy.isUserInitiatedExit(10)
                         && BackgroundHealthPolicy.isUserInitiatedExit(11),
                 "用户划掉或停止应用必须被排除");
-        input.previousSystemFreezeAtWallMs = 0L;
+        input.previousExitAtWallMs = 0L;
         input.nowWallMs = 25L * 60L * 60L * 1000L;
         check(!BackgroundHealthPolicy.evaluate(input).isAnomaly(),
                 "冻结历史时间未知时也不把无限期旧记录带进首页");
@@ -95,6 +96,44 @@ public final class BackgroundHealthPolicyTest {
         input.scanUptimeMs = 10 * 60_000L;
         check(BackgroundHealthPolicy.evaluate(input).isAnomaly(),
                 "冻结恢复后的首个tick即使扫描状态已回false，双停滞证据仍应保留告警");
+    }
+
+    private static void oppoKillAlertsButUserForceStopDoesNot() {
+        BackgroundHealthPolicy.Input input = activeScan();
+        input.manufacturer = "OPPO";
+        input.brand = "OPPO";
+        input.previousExitReasonCode = 13;
+        input.previousExitDescription = "o-kill(40)";
+        input.previousExitAtWallMs = 1_000_000L;
+        input.nowWallMs = 2_000_000L;
+        input.previousExitStage = "SCANNING";
+        input.previousExitStageAgeMs = 60_000L;
+        BackgroundHealthPolicy.Snapshot oKill = BackgroundHealthPolicy.evaluate(input);
+        check(oKill.isAnomaly() && oKill.kind == BackgroundHealthPolicy.Kind.PROCESS_OPPO_KILL,
+                "ColorOS o-kill 必须进入首页告警");
+        check(oKill.title.contains("o-kill"), "标题应明确是 o-kill");
+        check(oKill.detail.contains("自启动") && oKill.detail.contains("关联启动")
+                && oKill.detail.contains("允许后台活动"), "详情必须给出 ColorOS 设置步骤");
+
+        input.previousExitReasonCode = 10;
+        input.previousExitDescription =
+                "stop com.luca.geelykeyradar due to from pid 4501 (com.oplus.battery)";
+        BackgroundHealthPolicy.Snapshot battery = BackgroundHealthPolicy.evaluate(input);
+        check(battery.isAnomaly() && battery.kind == BackgroundHealthPolicy.Kind.PROCESS_OPPO_KILL,
+                "com.oplus.battery 强停不能因 reason=USER_REQUESTED 而漏报");
+        check(battery.title.contains("电池管理"), "标题应指出电池管理强停");
+
+        input.manufacturer = "vivo";
+        input.brand = "iQOO";
+        check(!BackgroundHealthPolicy.evaluate(input).isAnomaly(),
+                "非 ColorOS 机型不得套用 OPPO 规则");
+
+        input.manufacturer = "OPPO";
+        input.brand = "OPPO";
+        input.nowWallMs = input.previousExitAtWallMs
+                + BackgroundHealthPolicy.PROCESS_FREEZE_MAX_AGE_MS + 1L;
+        check(!BackgroundHealthPolicy.evaluate(input).isAnomaly(),
+                "超过 24 小时的旧退出记录不得反复告警");
     }
 
     private static void check(boolean condition, String message) {

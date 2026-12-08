@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.luca.geelykeyradar"
-    android:versionCode="630"
-    android:versionName="4.6.30-min">
+    android:versionCode="631"
+    android:versionName="4.6.31-min">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -140,6 +140,13 @@
             android:name=".ServiceWatchdogReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- ColorOS 周期看门狗：o-kill 后仍可由 JobScheduler 恢复服务。 -->
+        <service
+            android:name=".WatchdogJobService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <receiver
             android:name=".SystemScanReceiver"

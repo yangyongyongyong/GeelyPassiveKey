@@ -3227,6 +3227,11 @@ public class MainActivity extends Activity {
 
     private void requestBatteryWhitelist() {
         if (isBatteryWhitelisted()) {
+            if (OppoSystemSettings.isOppoFamily() && OppoSystemSettings.openBatterySettings(this)) {
+                Toast.makeText(this, "白名单已就绪；请在 ColorOS 电池页再允许后台活动",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
             Toast.makeText(this, "本应用已在电池白名单中，打开系统电池优化设置供你查看",
                     Toast.LENGTH_LONG).show();
             try {
@@ -3251,24 +3256,38 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** OriginOS 没有普通应用可调用的最近任务锁定API，这里给出可直接照做的系统操作说明。 */
+    /** 各 ROM 都没有公开的最近任务锁定 API，这里按厂商给出可直接照做的操作说明。 */
     private void showBackgroundLockGuide() {
+        boolean oppo = OppoSystemSettings.isOppoFamily();
+        String message;
+        if (oppo) {
+            message = "ColorOS 会在息屏或切到后台后挂起蓝牙扫描，前台服务也不能完全阻止。\n\n"
+                    + OppoBackgroundPolicy.guideSteps() + "\n\n"
+                    + "锁定后系统清理后台时更不容易杀掉本应用。";
+        } else {
+            message = "Android/OriginOS 没有允许普通 App 自动锁定最近任务卡片的公开接口。\n\n"
+                    + "请按下面操作：\n"
+                    + "1. 从屏幕底部上滑并停留，打开最近任务；\n"
+                    + "2. 找到“吉利无感钥匙”卡片；\n"
+                    + "3. 长按卡片，或点卡片右上角菜单，选择“锁定”；\n"
+                    + "4. 再确认自启动和后台高耗电已允许。\n\n"
+                    + "锁定后系统清理后台时更不容易杀掉本应用。";
+        }
         new AlertDialog.Builder(this)
-                .setTitle("锁定应用后台")
-                .setMessage("Android/OriginOS 没有允许普通 App 自动锁定最近任务卡片的公开接口。\n\n"
-                        + "请按下面操作：\n"
-                        + "1. 从屏幕底部上滑并停留，打开最近任务；\n"
-                        + "2. 找到“吉利无感钥匙”卡片；\n"
-                        + "3. 长按卡片，或点卡片右上角菜单，选择“锁定”；\n"
-                        + "4. 再确认自启动和后台高耗电已允许。\n\n"
-                        + "锁定后系统清理后台时更不容易杀掉本应用。")
+                .setTitle(oppo ? "ColorOS 后台保活" : "锁定应用后台")
+                .setMessage(message)
                 .setNegativeButton("关闭", null)
                 .setPositiveButton("打开后台设置", (dialog, which) -> openBackgroundHighUsageSettings())
                 .show();
     }
 
-    /** 优先打开系统电池优化页，失败后回退到应用详情，避免按钮静默无响应。 */
+    /** ColorOS 优先直达厂商电池页，其他系统走通用电池优化页，最后回退应用详情。 */
     private void openBackgroundHighUsageSettings() {
+        if (OppoSystemSettings.isOppoFamily() && OppoSystemSettings.openBatterySettings(this)) {
+            Toast.makeText(this, "请在 ColorOS 电池页允许后台活动，并关闭智能省电限制",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         try {
             startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             Toast.makeText(this, "请在系统页允许本应用后台高耗电", Toast.LENGTH_LONG).show();

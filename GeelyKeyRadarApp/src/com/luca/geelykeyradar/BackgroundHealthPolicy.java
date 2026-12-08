@@ -17,7 +17,8 @@ final class BackgroundHealthPolicy {
     enum Kind {
         NONE,
         TICK_GAP_FREEZE,
-        PROCESS_FREEZER
+        PROCESS_FREEZER,
+        PROCESS_OPPO_KILL
     }
 
     static final class Input {
@@ -27,7 +28,10 @@ final class BackgroundHealthPolicy {
         boolean officialConnected;
         boolean userStopped;
         boolean previousSystemFreeze;
-        long previousSystemFreezeAtWallMs;
+        long previousExitAtWallMs;
+        int previousExitReasonCode = -1;
+        String manufacturer = "";
+        String brand = "";
         long nowWallMs;
         long tickGapMs;
         long bleCallbackAgeMs = -1L;
@@ -81,28 +85,44 @@ final class BackgroundHealthPolicy {
                             + "，期间定时检查和蓝牙扫描同时停滞。请允许后台高耗电并锁定最近任务。");
         }
 
-        boolean recentFreeze = value.previousSystemFreeze
-                && value.previousSystemFreezeAtWallMs > 0L
-                && value.nowWallMs >= value.previousSystemFreezeAtWallMs
-                && value.nowWallMs - value.previousSystemFreezeAtWallMs <= PROCESS_FREEZE_MAX_AGE_MS
+        boolean recentExit = value.previousExitAtWallMs > 0L
+                && value.nowWallMs >= value.previousExitAtWallMs
+                && value.nowWallMs - value.previousExitAtWallMs <= PROCESS_FREEZE_MAX_AGE_MS
                 && !value.officialConnected;
-        if (recentFreeze) {
-            StringBuilder detail = new StringBuilder(
+        // ColorOS 的 o-kill / 电池强停比通用 FREEZER 更具体，优先展示厂商原因与设置步骤。
+        OppoBackgroundPolicy.ExitKind oppoKind = OppoBackgroundPolicy.isOppoFamily(
+                value.manufacturer, value.brand)
+                ? OppoBackgroundPolicy.classifyExit(value.previousExitReasonCode,
+                        value.previousExitDescription)
+                : OppoBackgroundPolicy.ExitKind.NONE;
+        if (recentExit && oppoKind != OppoBackgroundPolicy.ExitKind.NONE) {
+            return new Snapshot(Kind.PROCESS_OPPO_KILL,
+                    OppoBackgroundPolicy.title(oppoKind),
+                    OppoBackgroundPolicy.detail(oppoKind) + exitEvidence(value)
+                            + " 请开启自启动、关联启动、允许后台活动，并锁定最近任务。");
+        }
+        if (value.previousSystemFreeze && recentExit) {
+            return new Snapshot(Kind.PROCESS_FREEZER, "后台服务曾被系统冻结",
                     "系统退出记录为 REASON_FREEZER，上一次进程被系统冻结终止。"
-                            + "请允许后台高耗电、自启动并锁定最近任务。");
-            if (value.previousExitStage != null && !value.previousExitStage.isEmpty()) {
-                detail.append(" 冻结前阶段：").append(value.previousExitStage);
-                if (value.previousExitStageAgeMs >= 0L) {
-                    detail.append("（约 ").append(duration(value.previousExitStageAgeMs)).append("前）");
-                }
-                detail.append('。');
-            }
-            if (value.previousExitDescription != null && !value.previousExitDescription.isEmpty()) {
-                detail.append(" 系统说明：").append(value.previousExitDescription);
-            }
-            return new Snapshot(Kind.PROCESS_FREEZER, "后台服务曾被系统冻结", detail.toString());
+                            + "请允许后台高耗电、自启动并锁定最近任务。" + exitEvidence(value));
         }
         return none();
+    }
+
+    /** 最近一次退出的阶段与系统说明，只用于解释原因，不参与是否告警。 */
+    private static String exitEvidence(Input value) {
+        StringBuilder detail = new StringBuilder();
+        if (value.previousExitStage != null && !value.previousExitStage.isEmpty()) {
+            detail.append(" 死亡前阶段：").append(value.previousExitStage);
+            if (value.previousExitStageAgeMs >= 0L) {
+                detail.append("（约 ").append(duration(value.previousExitStageAgeMs)).append("前）");
+            }
+            detail.append('。');
+        }
+        if (value.previousExitDescription != null && !value.previousExitDescription.isEmpty()) {
+            detail.append(" 系统说明：").append(value.previousExitDescription);
+        }
+        return detail.toString();
     }
 
     /** Android ApplicationExitInfo.REASON_FREEZER 的公开值与旧 SDK 兼容判定。 */

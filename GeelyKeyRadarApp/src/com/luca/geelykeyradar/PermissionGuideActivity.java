@@ -81,8 +81,8 @@ public class PermissionGuideActivity extends Activity {
                 "设置 → 电池 → 后台耗电管理 → 吉利无感钥匙",
                 R.drawable.ic_permission_battery),
         VENDOR_BACKGROUND("厂商后台与自启动",
-                "OriginOS 的后台高耗电和自启动没有可读的统一 API，需要你手动确认一次。",
-                "i管家 → 自启动 → 吉利无感钥匙；设置 → 电池 → 后台耗电管理 → 允许",
+                "不同厂商会限制后台扫描与自启动，入口也没有可读的统一 API，需要你手动确认一次。",
+                "设置 → 应用 → 自启动 / 关联启动；电池 → 允许后台活动",
                 R.drawable.ic_permission_background);
 
         final String title;
@@ -424,10 +424,20 @@ public class PermissionGuideActivity extends Activity {
                             : background.needsManualCheck() ? COLOR_AMBER_SOFT : COLOR_GREEN_SOFT,
                     background.needsAction() ? COLOR_RED
                             : background.needsManualCheck() ? COLOR_AMBER : COLOR_GREEN));
+            if (OppoSystemSettings.isOppoFamily()) {
+                content.addView(infoCard("OPPO / 一加 / realme（ColorOS）",
+                        "ColorOS 会在息屏或切后台后挂起蓝牙扫描，前台服务也不能完全阻止；"
+                                + "电池白名单只是其中一项。\n\n" + OppoBackgroundPolicy.guideSteps(),
+                        COLOR_AMBER_SOFT, COLOR_AMBER));
+            }
         } else if (step == GuideStep.VENDOR_BACKGROUND) {
-            content.addView(infoCard("vivo / OriginOS",
-                    "需要确认两处：后台高耗电允许，自启动允许。不同系统版本入口名称可能略有差异。\n\n"
-                            + "厂商开关没有公开读取接口，所以这里只能记录“已手动确认”，不会伪装成自动检测成功。",
+            boolean oppo = OppoSystemSettings.isOppoFamily();
+            content.addView(infoCard(oppo ? "OPPO / 一加 / realme（ColorOS）"
+                            : "vivo / OriginOS",
+                    (oppo ? OppoBackgroundPolicy.guideSteps()
+                            : "需要确认两处：后台高耗电允许，自启动允许。不同系统版本入口名称可能略有差异。")
+                            + "\n\n厂商开关没有公开读取接口，所以这里只能记录“已手动确认”，"
+                            + "不会伪装成自动检测成功。",
                     COLOR_CARD_SOFT, COLOR_TEXT));
         }
         content.addView(space(24));
@@ -726,7 +736,10 @@ public class PermissionGuideActivity extends Activity {
                 requestBatteryWhitelist();
                 break;
             case VENDOR_BACKGROUND:
-                openAppDetails();
+                if (!OppoSystemSettings.isOppoFamily()
+                        || !OppoSystemSettings.openStartupSettings(this)) {
+                    openAppDetails();
+                }
                 break;
             default:
                 break;
@@ -768,6 +781,10 @@ public class PermissionGuideActivity extends Activity {
 
     private void requestBatteryWhitelist() {
         if (PermissionStatus.isBatteryWhitelisted(this)) {
+            if (OppoSystemSettings.isOppoFamily() && OppoSystemSettings.openBatterySettings(this)) {
+                toast("请在 ColorOS 电池页允许后台活动，并关闭智能省电限制");
+                return;
+            }
             try {
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             } catch (Throwable ignored) {
@@ -905,6 +922,9 @@ public class PermissionGuideActivity extends Activity {
     }
 
     private void openBatterySettings() {
+        if (OppoSystemSettings.isOppoFamily() && OppoSystemSettings.openBatterySettings(this)) {
+            return;
+        }
         try {
             startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
         } catch (Throwable ignored) {

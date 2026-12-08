@@ -4462,7 +4462,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         DiagnosticLog.ProcessExitSummary exitSummary = DiagnosticLog.processExitSummary();
         input.userStopped = !serviceEnabled || exitSummary.isUserInitiated();
         input.previousSystemFreeze = exitSummary.isSystemFreeze();
-        input.previousSystemFreezeAtWallMs = exitSummary.atWallMs;
+        input.previousExitAtWallMs = exitSummary.atWallMs;
+        input.previousExitReasonCode = exitSummary.reasonCode;
+        input.manufacturer = Build.MANUFACTURER;
+        input.brand = Build.BRAND;
         input.previousExitDescription = exitSummary.description;
         input.previousExitStage = exitSummary.processStage;
         input.previousExitStageAgeMs = exitSummary.processStageAgeMs;
