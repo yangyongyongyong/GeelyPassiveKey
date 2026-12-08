@@ -7,6 +7,8 @@ public final class RangingDisplayPolicyTest {
         staleAndInvalidValuesDoNotPretendToBeLive();
         unavailableAndIdleHaveClearText();
         labelsStayStable();
+        vivoIsBlockedButOtherDevicesRemainAvailable();
+        stopSettleFailureAndAddressCooldownsPreventRapidRestart();
         System.out.println("RangingDisplayPolicyTest passed");
     }
 
@@ -62,6 +64,43 @@ public final class RangingDisplayPolicyTest {
         check("BLE CS".equals(RangingDisplayPolicy.technologyLabel(1)), "BLE CS 标签");
         check("高".equals(RangingDisplayPolicy.confidenceLabel(2)), "高置信度");
         check("未知".equals(RangingDisplayPolicy.confidenceLabel(99)), "未知置信度不得崩溃");
+    }
+
+    private static void vivoIsBlockedButOtherDevicesRemainAvailable() {
+        check(RangingDisplayPolicy.isOemBlocked("vivo", "vivo", "V2426A"),
+                "vivo 必须禁用系统测距");
+        check(RangingDisplayPolicy.isOemBlocked("iQOO", "vivo", "PD2426"),
+                "iQOO/OriginOS 也必须禁用系统测距");
+        check(!RangingDisplayPolicy.isOemBlocked("Google", "google", "Pixel 9"),
+                "非 vivo 设备不能被误封");
+        check(RangingDisplayPolicy.platformBlockedReason("vivo", "vivo", "V2426A").contains("重启风险"),
+                "禁用原因应明确提示系统重启风险");
+    }
+
+    private static void stopSettleFailureAndAddressCooldownsPreventRapidRestart() {
+        RangingDisplayPolicy.SessionGate gate = new RangingDisplayPolicy.SessionGate();
+        String address = "AA:BB:CC:DD:EE:FF";
+        check(RangingDisplayPolicy.canStart(gate, address, 10_000L),
+                "首次启动应允许");
+        gate.recordStart(address, 10_000L);
+        check(!RangingDisplayPolicy.canStart(gate, address.toLowerCase(),
+                10_000L + RangingDisplayPolicy.SAME_ADDRESS_COOLDOWN_MS - 1L),
+                "同一地址冷却期内不得重复注册");
+        check(RangingDisplayPolicy.canStart(gate, address,
+                10_000L + RangingDisplayPolicy.SAME_ADDRESS_COOLDOWN_MS),
+                "同地址冷却结束后应允许");
+        gate.recordStop(200_000L);
+        check(!RangingDisplayPolicy.canStart(gate, address, 200_500L),
+                "停止后必须等待系统清理");
+        check(RangingDisplayPolicy.canStart(gate, address,
+                200_000L + RangingDisplayPolicy.STOP_SETTLE_MS),
+                "停止清理窗口结束后应允许新地址");
+        gate.recordFailure(300_000L);
+        check(!RangingDisplayPolicy.canStart(gate, "11:22:33:44:55:66", 300_100L),
+                "启动失败后必须全局冷却");
+        check(RangingDisplayPolicy.startBlockedReason(gate, address, 300_100L)
+                        .contains("冷却"),
+                "失败冷却应给用户明确原因");
     }
 
     private static void check(boolean condition, String message) {

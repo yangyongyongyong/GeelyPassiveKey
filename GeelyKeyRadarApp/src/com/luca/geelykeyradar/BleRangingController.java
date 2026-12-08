@@ -22,30 +22,73 @@ final class BleRangingController {
     }
 
     private Engine engine;
+    private final RangingDisplayPolicy.SessionGate sessionGate = new RangingDisplayPolicy.SessionGate();
+    private String lastPlatformReason = "";
 
     static boolean isSupported(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 36) return false;
+        if (platformBlocked(context)) return false;
         return Api36.isSupported(context);
     }
 
     static String supportSummary(Context context) {
         if (Build.VERSION.SDK_INT < 36) return "需要 Android 16（API 36）";
+        String platformReason = platformBlockedReason(context);
+        if (!platformReason.isEmpty()) return platformReason;
         if (!isSupported(context)) return "系统未提供 RANGING_SERVICE";
         return "可用 BLE RSSI 测距（是否支持由系统能力决定）";
+    }
+
+    private static String platformBlockedReason(Context context) {
+        if (context == null) return "";
+        return RangingDisplayPolicy.platformBlockedReason(Build.MANUFACTURER, Build.BRAND, Build.MODEL);
+    }
+
+    private static boolean platformBlocked(Context context) {
+        return !platformBlockedReason(context).isEmpty();
     }
 
     boolean start(Context context, String address, Listener listener) {
         if (context == null || address == null || address.isEmpty()) return false;
         stop();
         if (Build.VERSION.SDK_INT < 36) return false;
-        engine = new Api36();
-        return engine.start(context, address, listener);
+        String platformReason = platformBlockedReason(context);
+        if (!platformReason.isEmpty()) {
+            lastPlatformReason = platformReason;
+            if (listener != null) listener.onState(false, platformReason);
+            DiagnosticLog.event("Ranging", "UNAVAILABLE", "reason=OEM_SYSTEM_SERVICE_CRASH_RISK");
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (!RangingDisplayPolicy.canStart(sessionGate, address, now)) {
+            String reason = RangingDisplayPolicy.startBlockedReason(sessionGate, address, now);
+            if (listener != null) listener.onState(false, reason);
+            DiagnosticLog.detail("Ranging", "START_BLOCKED", "address_id="
+                    + DiagnosticLog.fingerprint(address) + " reason=" + reason.replace(' ', '_'));
+            return false;
+        }
+        engine = new Api36(sessionGate);
+        boolean started = engine.start(context, address, listener);
+        if (!started) {
+            engine = null;
+            sessionGate.recordFailure(SystemClock.elapsedRealtime());
+            return false;
+        }
+        sessionGate.recordStart(address, now);
+        return true;
+    }
+
+    String lastPlatformReason() {
+        return lastPlatformReason;
     }
 
     void stop() {
         Engine current = engine;
         engine = null;
-        if (current != null) current.stop();
+        if (current != null) {
+            current.stop();
+            sessionGate.recordStop(SystemClock.elapsedRealtime());
+        }
     }
 
     boolean isActive() {
@@ -61,11 +104,17 @@ final class BleRangingController {
     }
 
     private static final class Api36 implements Engine {
+        private final RangingDisplayPolicy.SessionGate gate;
         private ExecutorService executor;
         private android.ranging.RangingSession session;
         private android.os.CancellationSignal cancellation;
         private Listener listener;
+        private boolean requested;
         private boolean active;
+
+        Api36(RangingDisplayPolicy.SessionGate gate) {
+            this.gate = gate;
+        }
 
         static boolean isSupported(Context context) {
             try {
@@ -81,19 +130,19 @@ final class BleRangingController {
             this.listener = listener;
             try {
                 if (!BluetoothAdapter.checkBluetoothAddress(address)) {
-                    fail("车辆蓝牙地址无效");
+                    fail("车辆蓝牙地址无效", false);
                     return false;
                 }
                 android.ranging.RangingManager manager = context.getApplicationContext()
                         .getSystemService(android.ranging.RangingManager.class);
                 if (manager == null) {
-                    fail("系统未提供 RANGING_SERVICE");
+                    fail("系统未提供 RANGING_SERVICE", false);
                     return false;
                 }
                 executor = Executors.newSingleThreadExecutor();
                 session = manager.createRangingSession(executor, new SessionCallback());
                 if (session == null) {
-                    fail("无法创建测距会话");
+                    fail("无法创建测距会话", true);
                     return false;
                 }
 
@@ -117,17 +166,19 @@ final class BleRangingController {
                                 .setSessionConfig(new android.ranging.SessionConfig.Builder().build())
                                 .build();
                 cancellation = session.start(preference);
-                active = true;
-                state(true, "测距会话已请求，等待系统打开");
-                DiagnosticLog.event("Ranging", "START", "technology=BLE_RSSI address_id="
+                // 请求已交给系统；必须等待 onStarted 才认为测距真正建立。
+                requested = true;
+                active = false;
+                state(true, "测距请求已提交，等待系统确认");
+                DiagnosticLog.event("Ranging", "START_REQUESTED", "technology=BLE_RSSI address_id="
                         + DiagnosticLog.fingerprint(address));
                 return true;
             } catch (SecurityException denied) {
-                fail("缺少 RANGING 权限或系统策略禁止");
+                fail("缺少 RANGING 权限或系统策略禁止", false);
                 return false;
             } catch (Throwable error) {
                 DiagnosticLog.bridgeError("Ranging", "START_ERROR", error);
-                fail("系统未开放 android.ranging：" + error.getClass().getSimpleName());
+                fail("系统未开放 android.ranging：" + error.getClass().getSimpleName(), true);
                 return false;
             }
         }
@@ -135,6 +186,7 @@ final class BleRangingController {
         @Override
         public void stop() {
             active = false;
+            requested = false;
             if (cancellation != null) {
                 try {
                     cancellation.cancel();
@@ -159,32 +211,36 @@ final class BleRangingController {
 
         @Override
         public boolean isActive() {
-            return active;
+            return active || requested;
         }
 
         private final class SessionCallback implements android.ranging.RangingSession.Callback {
             @Override
             public void onOpened() {
-                if (!active) return;
+                if (!requested) return;
                 state(true, "测距会话已打开，等待车辆广播");
             }
 
             @Override
             public void onOpenFailed(int reason) {
+                requested = false;
                 active = false;
+                markFailure();
                 state(false, "打开失败：" + reasonLabel(reason));
             }
 
             @Override
             public void onStarted(android.ranging.RangingDevice peer, int technology) {
-                if (!active) return;
+                if (!requested) return;
+                requested = false;
+                active = true;
                 state(true, "已开始：" + RangingDisplayPolicy.technologyLabel(technology));
             }
 
             @Override
             public void onResults(android.ranging.RangingDevice peer,
                                   android.ranging.RangingData data) {
-                if (!active || data == null || listener == null) return;
+                if (!requested || data == null || listener == null) return;
                 RangingDisplayPolicy.Input input = new RangingDisplayPolicy.Input();
                 input.active = true;
                 input.available = true;
@@ -201,13 +257,17 @@ final class BleRangingController {
 
             @Override
             public void onStopped(android.ranging.RangingDevice peer, int technology) {
+                requested = false;
                 active = false;
+                markStopped();
                 state(false, "已停止：" + RangingDisplayPolicy.technologyLabel(technology));
             }
 
             @Override
             public void onClosed(int reason) {
+                requested = false;
                 active = false;
+                markStopped();
                 state(false, "会话已关闭：" + reasonLabel(reason));
             }
         }
@@ -216,8 +276,27 @@ final class BleRangingController {
             if (listener != null) listener.onState(active, message);
         }
 
-        private void fail(String message) {
+        private void markFailure() {
+            // Api36 是每次 start 新建的内部实例；通过外层 gate 记录失败冷却。
+            outerFailure();
+        }
+
+        private void markStopped() {
+            outerStop();
+        }
+
+        private void outerFailure() {
+            gate.recordFailure(SystemClock.elapsedRealtime());
+        }
+
+        private void outerStop() {
+            gate.recordStop(SystemClock.elapsedRealtime());
+        }
+
+        private void fail(String message, boolean systemFailure) {
+            requested = false;
             active = false;
+            if (systemFailure) outerFailure();
             state(false, message);
             DiagnosticLog.event("Ranging", "UNAVAILABLE", "reason="
                     + (message == null ? "" : message.replace(' ', '_')));

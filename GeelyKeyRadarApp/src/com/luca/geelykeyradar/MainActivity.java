@@ -1009,7 +1009,10 @@ public class MainActivity extends Activity {
         rangingButton = tonalButton("开始实时测距");
         rangingButton.setOnClickListener(v -> toggleRanging());
         rangingCard.addView(rangingButton, buttonLp());
-        rangingCard.addView(text("需要 Android 16、系统 RANGING_SERVICE 与测距权限。测距会占用蓝牙扫描，建议停车调试时开启。",
+        rangingCard.addView(text("需要 Android 16、系统 RANGING_SERVICE 与测距权限。测距会占用蓝牙扫描，建议停车调试时开启。"
+                        + (RangingDisplayPolicy.isOemBlocked(Build.MANUFACTURER, Build.BRAND, Build.MODEL)
+                        ? "\n此设备系统测距服务存在系统进程重启风险，已禁用。"
+                        : " 同一地址 2 分钟内不可重复注册，失败后自动冷却 5 分钟。"),
                 11, COLOR_MUTED, Typeface.NORMAL), supportLp());
         maintenancePage.addView(rangingCard, cardLp());
 
@@ -1234,6 +1237,7 @@ public class MainActivity extends Activity {
         styleNavItem(maintenanceTab, maintenanceTabIconContainer, maintenanceTabIcon, maintenanceTabLabel,
                 tab == TAB_MAINTENANCE);
         if (tab != TAB_MAINTENANCE) stopRanging("切换页面");
+        refreshRangingAvailability();
         if (mainScrollView != null) mainScrollView.scrollTo(0, 0);
     }
 
@@ -2537,6 +2541,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** vivo/OriginOS 的系统测距服务有已知 system_server 崩溃风险，入口保持禁用。 */
+    private void refreshRangingAvailability() {
+        if (rangingButton == null) return;
+        String blocked = BleRangingController.supportSummary(this);
+        if (RangingDisplayPolicy.isOemBlocked(Build.MANUFACTURER, Build.BRAND, Build.MODEL)
+                || !BleRangingController.isSupported(this)) {
+            rangingButton.setEnabled(false);
+            rangingButton.setText("实验测距不可用");
+            if (rangingDetailView != null && straightRangingInactive()) {
+                rangingDetailView.setText(blocked);
+            }
+        } else if (!rangingController.isActive()) {
+            rangingButton.setEnabled(true);
+            rangingButton.setText("开始实时测距");
+        }
+    }
+
+    private boolean straightRangingInactive() {
+        return rangingController == null || !rangingController.isActive();
+    }
+
     /** 实时测距只影响界面，不改变无感解锁阈值或车控安全门。 */
     private void toggleRanging() {
         if (rangingController.isActive()) {
@@ -2554,9 +2579,10 @@ public class MainActivity extends Activity {
             return;
         }
         if (!BleRangingController.isSupported(this)) {
-            Toast.makeText(this, BleRangingController.supportSummary(this),
-                    Toast.LENGTH_LONG).show();
-            rangingDetailView.setText(BleRangingController.supportSummary(this));
+            String unavailable = BleRangingController.supportSummary(this);
+            Toast.makeText(this, unavailable, Toast.LENGTH_LONG).show();
+            rangingDetailView.setText(unavailable);
+            refreshRangingAvailability();
             return;
         }
         if (!hasRangingPermission()) {
@@ -2576,6 +2602,7 @@ public class MainActivity extends Activity {
                     }
                     if (rangingDetailView != null) rangingDetailView.setText(message);
                     if (!active && rangingBar != null) rangingBar.setProgress(0);
+                    if (!active) refreshRangingAvailability();
                 });
             }
 
@@ -2591,9 +2618,8 @@ public class MainActivity extends Activity {
                 });
             }
         });
-        if (!started && rangingButton != null) {
-            rangingButton.setEnabled(true);
-            rangingButton.setText("开始实时测距");
+        if (!started) {
+            refreshRangingAvailability();
         }
     }
 
