@@ -135,6 +135,9 @@ javac -source 11 -target 11 -d "$TEST_DIR" \
     "$APP_DIR/src/com/luca/geelykeyradar/BluetoothCapabilityPolicy.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/SignalCadenceTracker.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/RangingDisplayPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/AssistantCommandPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/AddressRotationPolicy.java" \
+    "$APP_DIR/src/com/luca/geelykeyradar/WakeDeliveryPolicy.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/RecentControlHistory.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/VehicleLearningState.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/VehicleBeacon.java" \
@@ -168,7 +171,7 @@ javac -source 11 -target 11 -d "$TEST_DIR" \
     "$APP_DIR/src/com/luca/geelykeyradar/UpdatePolicy.java" \
     "$APP_DIR/src/com/luca/geelykeyradar/LogUploadPolicy.java" \
     "$APP_DIR/tests/com/luca/geelykeyradar/"*Test.java
-for TEST_CLASS in PassiveKeyLogicTest RssiPipelineTest RssiChartSeriesTest GattAuthFrameParserTest AuthObserverPolicyTest PendingControlTest NotificationEpochTest RotatingFileLogTest DiagnosticsTest BackgroundHealthPolicyTest OppoBackgroundPolicyTest WatchdogPolicyTest BroadcastPeriodProbeTest DailyActivePolicyTest CompanionAuxPolicyTest UnlockTraceTest ProcessStateSummaryCodecTest BackgroundRestrictionPolicyTest BluetoothCapabilityPolicyTest SignalCadenceTrackerTest RangingDisplayPolicyTest RecentControlHistoryTest CompatibilityAdDecoderTest VehicleLearningStateTest OfficialBrandPolicyTest NotificationTextParserTest NotificationCandidatePolicyTest NotificationKeepAliveGuideTest PowerSavePolicyTest FirstConnectFlowTest VehicleIdentityTest VehicleGarageTest VehicleTargetSelectorTest VehicleWakeGateTest ConnectedPeerSelectorTest VehicleScanPolicyTest ScanHealthPolicyTest ScanFailurePolicyTest InteractiveWakePolicyTest NotificationRecoveryPolicyTest UnlockRecoveryPolicyTest NotificationTransportPolicyTest OfficialReadyGateTest WidgetTokenPolicyTest WidgetRemoteViewsSpecTest LockDeliveryPolicyTest ThresholdSettingsFormTest VehicleParamCodecTest PermissionAuditTest UpdatePolicyTest LiveActivityTest LogUploadPolicyTest; do
+for TEST_CLASS in PassiveKeyLogicTest RssiPipelineTest RssiChartSeriesTest GattAuthFrameParserTest AuthObserverPolicyTest PendingControlTest NotificationEpochTest RotatingFileLogTest DiagnosticsTest BackgroundHealthPolicyTest OppoBackgroundPolicyTest WatchdogPolicyTest BroadcastPeriodProbeTest DailyActivePolicyTest CompanionAuxPolicyTest UnlockTraceTest ProcessStateSummaryCodecTest BackgroundRestrictionPolicyTest BluetoothCapabilityPolicyTest SignalCadenceTrackerTest RangingDisplayPolicyTest AssistantCommandPolicyTest AddressRotationPolicyTest WakeDeliveryPolicyTest WidgetRouteWithoutAclTest RecentControlHistoryTest CompatibilityAdDecoderTest VehicleLearningStateTest OfficialBrandPolicyTest NotificationTextParserTest NotificationCandidatePolicyTest NotificationKeepAliveGuideTest PowerSavePolicyTest FirstConnectFlowTest VehicleIdentityTest VehicleGarageTest VehicleTargetSelectorTest VehicleWakeGateTest ConnectedPeerSelectorTest VehicleScanPolicyTest ScanHealthPolicyTest ScanFailurePolicyTest InteractiveWakePolicyTest NotificationRecoveryPolicyTest UnlockRecoveryPolicyTest NotificationTransportPolicyTest OfficialReadyGateTest WidgetTokenPolicyTest WidgetRemoteViewsSpecTest LockDeliveryPolicyTest ThresholdSettingsFormTest VehicleParamCodecTest PermissionAuditTest UpdatePolicyTest LiveActivityTest LogUploadPolicyTest; do
     java -ea -cp "$TEST_DIR" "com.luca.geelykeyradar.$TEST_CLASS"
 done
 
@@ -176,9 +179,14 @@ bash "$APP_DIR/tests/version_naming_test.sh"
 
 echo "[2/6] 编译资源"
 "$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/res" -o "$BUILD_DIR/res.zip"
+AAPT_ASSETS=()
+if [ -d "$APP_DIR/assets" ]; then
+    AAPT_ASSETS=(-A "$APP_DIR/assets")
+fi
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" \
     --manifest "$APP_DIR/AndroidManifest.xml" \
     --java "$GEN_DIR" \
+    "${AAPT_ASSETS[@]}" \
     -o "$BUILD_DIR/unsigned.apk" \
     "$BUILD_DIR/res.zip"
 

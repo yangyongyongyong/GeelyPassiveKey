@@ -297,10 +297,53 @@ final class VehicleTargetSelector<T extends VehicleBeacon> {
         return true;
     }
 
+    /** 地址轮换判定：候选是否仍满足厂商/VIN 稳定发现线索。 */
+    boolean stableDiscoveryFor(VehicleIdentity known, T ad, long nowMs) {
+        if (known == null || ad == null) return false;
+        VehicleIdentity.Match current = match(known, entries.get(ad.stableKey()), nowMs);
+        if (current == VehicleIdentity.Match.CONFLICT
+                || current == VehicleIdentity.Match.NONE) return false;
+        return known.stableDiscoveryMatches(ad);
+    }
+
+    /** 轮换证据：厂商/VIN 稳定线索，或无签名车辆的 GeelyVehicle 名称+尾号完全一致。 */
+    boolean rotationEvidence(VehicleIdentity known, T ad, long nowMs) {
+        if (known == null || ad == null) return false;
+        Entry<T> entry = entries.get(ad.stableKey());
+        if (entry == null) return false;
+        VehicleIdentity.Match current = match(known, entry, nowMs);
+        if (current == VehicleIdentity.Match.CONFLICT
+                || current == VehicleIdentity.Match.NONE) return false;
+        return stableDiscoveryFor(known, ad, nowMs) || known.rotationNameTailMatches(ad);
+    }
+
+    /** 候选连续观测次数，用于轮换后的 HINT 门槛。 */
+    int sightingCount(T ad) {
+        Entry<T> entry = ad == null ? null : entries.get(ad.stableKey());
+        return entry == null ? 0 : entry.sightings;
+    }
+
+    /** 候选首次到最近一次观测的跨度，用于轮换后的 HINT 门槛。 */
+    long observedSpanMs(T ad, long nowMs) {
+        Entry<T> entry = ad == null ? null : entries.get(ad.stableKey());
+        if (entry == null || entry.latest == null) return 0L;
+        return Math.max(0L, entry.latest.seenAtMs - entry.firstSeenAtMs);
+    }
+
     /** 返回候选的真实第一包采集时间，用于计算先观察后选择的耗时。 */
     long firstSeenAtMs(String address) {
         Entry<T> entry = entries.get(address);
         return entry == null ? 0L : entry.firstSeenAtMs;
+    }
+
+    /** 当前最强的新鲜候选，只用于只读诊断提示，不改变主目标选择。 */
+    T latestObserved() {
+        T best = null;
+        for (Entry<T> entry : entries.values()) {
+            if (entry.latest == null) continue;
+            if (best == null || entry.latest.seenAtMs > best.seenAtMs) best = entry.latest;
+        }
+        return best;
     }
 
     /** 只读输出命名观察数、跨度及重置原因，不泄露名称或改动候选状态。 */

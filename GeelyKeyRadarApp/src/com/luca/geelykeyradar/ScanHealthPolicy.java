@@ -77,6 +77,16 @@ final class ScanHealthPolicy {
         if (lastRestartAtMs > 0L && nowMs - lastRestartAtMs < throttleMs) {
             return Action.NONE;
         }
+        // 多次硬重置仍零回调时（例如 HyperOS/Android 17 的 BLE 代理失效），
+        // 后台继续 45 秒重建只会触发系统扫描限频；改为分钟级退避。
+        // 亮屏/解锁的显式恢复路径不受此退避影响，仍保证用户可快速拉回扫描。
+        if (!forceInteractive) {
+            long escalated = AddressRotationPolicy.backoffMsFor(consecutiveStaleRestarts, false);
+            if (escalated > 0L && lastRestartAtMs > 0L
+                    && nowMs - lastRestartAtMs < escalated) {
+                return Action.NONE;
+            }
+        }
         if (forceInteractive) return Action.HARD_RESET;
         return ((consecutiveStaleRestarts + 1) % HARD_RESET_AFTER_RESTARTS) == 0
                 ? Action.HARD_RESET : Action.RESTART;

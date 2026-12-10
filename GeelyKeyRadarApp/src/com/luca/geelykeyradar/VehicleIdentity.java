@@ -88,6 +88,23 @@ final class VehicleIdentity {
         return VehicleDiscoverySignature.matches(manufacturerPrefix(), observed);
     }
 
+    /**
+     * 无厂商签名车辆（例如 GATT 学到 GeelyVehicleXXX 但广播不带厂商前缀）的轮换线索。
+     *
+     * 只作为“可交给官方鉴权验证”的发现线索，仍不授予 RSSI 测距资格。
+     * 必须有完整 GeelyVehicle 名称且三位尾号与已学身份完全一致，避免同尾号邻车误唤醒。
+     */
+    boolean rotationNameTailMatches(VehicleBeacon ad) {
+        if (ad == null || !VehicleLearningState.hasAddress(address)) return false;
+        if (hasUsableSignature() || manufacturerId >= 0) return false;
+        if (!VehicleBeacon.isGeelyVehicleName(name)) return false;
+        String knownTail = VehicleBeacon.vinTailFromName(name);
+        String observedTail = VehicleBeacon.isGeelyVehicleName(ad.name)
+                ? VehicleBeacon.vinTailFromName(ad.name) : ad.vinTail3;
+        if (knownTail.length() < 2 || observedTail.length() < 2) return false;
+        return knownTail.equalsIgnoreCase(observedTail);
+    }
+
     /** 判断完整名称是否匹配；公共 GeelyVehicle 前缀不是跨地址身份依据。 */
     boolean matchesName(String observedName) {
         if (!VehicleBeacon.isGeelyVehicleName(observedName)) return false;

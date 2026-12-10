@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="assistant_status"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_status_short"
+        android:shortcutLongLabel="@string/shortcut_status_long">
+        <intent
+            android:action="com.luca.geelykeyradar.action.ASSISTANT_STATUS"
+            android:targetPackage="com.luca.geelykeyradar"
+            android:targetClass="com.luca.geelykeyradar.AssistantControlActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="assistant_lock"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_lock_short"
+        android:shortcutLongLabel="@string/shortcut_lock_long">
+        <intent
+            android:action="com.luca.geelykeyradar.action.ASSISTANT_LOCK"
+            android:targetPackage="com.luca.geelykeyradar"
+            android:targetClass="com.luca.geelykeyradar.AssistantControlActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="assistant_unlock"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_unlock_short"
+        android:shortcutLongLabel="@string/shortcut_unlock_long">
+        <intent
+            android:action="com.luca.geelykeyradar.action.ASSISTANT_UNLOCK"
+            android:targetPackage="com.luca.geelykeyradar"
+            android:targetClass="com.luca.geelykeyradar.AssistantControlActivity" />
+    </shortcut>
+</shortcuts>
