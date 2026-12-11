@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.luca.geelykeyradar"
-    android:versionCode="632"
-    android:versionName="4.6.32-min">
+    android:versionCode="631"
+    android:versionName="4.6.31-min">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -86,26 +86,6 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <meta-data
-                android:name="android.app.shortcuts"
-                android:resource="@xml/assistant_shortcuts" />
-        </activity>
-
-        <!-- 小V / 快捷方式 / 自动化工具的确认页：任何入口都不直接静默解锁。 -->
-        <activity
-            android:name=".AssistantControlActivity"
-            android:exported="true"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:screenOrientation="portrait"
-            android:theme="@android:style/Theme.Material.NoActionBar"
-            android:configChanges="orientation|screenSize|keyboardHidden">
-            <intent-filter>
-                <action android:name="com.luca.geelykeyradar.action.ASSISTANT_STATUS" />
-                <action android:name="com.luca.geelykeyradar.action.ASSISTANT_LOCK" />
-                <action android:name="com.luca.geelykeyradar.action.ASSISTANT_UNLOCK" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
         </activity>
 
         <activity
@@ -134,23 +114,6 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice" />
-
-        <!-- Android 16 App Functions：默认禁用，运行时仅在 API 36+ 启用。 -->
-        <service
-            android:name=".AssistantAppFunctionService"
-            android:enabled="false"
-            android:exported="true"
-            android:permission="android.permission.BIND_APP_FUNCTION_SERVICE">
-            <property
-                android:name="android.app.appfunctions.schema"
-                android:value="app_functions_schema.xsd" />
-            <property
-                android:name="android.app.appfunctions.v2"
-                android:value="assistant_app_functions.xml" />
-            <intent-filter>
-                <action android:name="android.app.appfunctions.AppFunctionService" />
-            </intent-filter>
-        </service>
 
         <service
             android:name=".KeyNotificationBridgeService"

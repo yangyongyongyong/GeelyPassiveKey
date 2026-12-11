@@ -1804,37 +1804,17 @@ public class MainActivity extends Activity {
         if (overviewServiceAnomalyCard == null || overviewServiceAnomalyTitleView == null
                 || overviewServiceAnomalyDetailView == null) return;
         BackgroundHealthPolicy.Snapshot health = service == null ? null : service.getBackgroundHealth();
-        boolean rotation = status != null && status.addressRotationHint != null
-                && !status.addressRotationHint.isEmpty();
-        boolean delivery = status != null && status.wakeDeliveryHint != null
-                && !status.wakeDeliveryHint.isEmpty();
-        if (!rotation && !delivery && (health == null || !health.isAnomaly()
+        if (health == null || !health.isAnomaly()
                 || (status != null && !status.serviceEnabled)
-                || !new VehicleIdentityStore(this).isServiceEnabled())) {
+                || !new VehicleIdentityStore(this).isServiceEnabled()) {
             overviewServiceAnomalyCard.setVisibility(View.GONE);
             return;
         }
-        if (delivery) {
-            // 官方接受唤醒但零 ACL：优先级最高，用户必须手动重连或启用小组件通道。
-            overviewServiceAnomalyTitleView.setText("官方端未建立连接");
-            overviewServiceAnomalyDetailView.setText(status.wakeDeliveryHint
-                    + "\n点击查看保活设置与处理建议");
-            overviewServiceAnomalyCard.setContentDescription("官方端未建立连接。"
-                    + status.wakeDeliveryHint + "。点击查看保活设置与处理建议");
-        } else if (rotation) {
-            // 地址轮换时优先提示，避免用户以为“没信号/没开通知”；该提示只读，不改变车控资格。
-            overviewServiceAnomalyTitleView.setText("本车蓝牙地址已轮换");
-            overviewServiceAnomalyDetailView.setText(status.addressRotationHint
-                    + "\n点击查看保活设置与处理建议");
-            overviewServiceAnomalyCard.setContentDescription("本车蓝牙地址已轮换。"
-                    + status.addressRotationHint + "。点击查看保活设置与处理建议");
-        } else {
-            overviewServiceAnomalyTitleView.setText(health.title);
-            overviewServiceAnomalyDetailView.setText(health.detail
-                    + "\n点击查看保活设置与处理建议");
-            overviewServiceAnomalyCard.setContentDescription("后台服务异常。" + health.detail
-                    + "。点击查看保活设置与处理建议");
-        }
+        overviewServiceAnomalyTitleView.setText(health.title);
+        overviewServiceAnomalyDetailView.setText(health.detail
+                + "\n点击查看保活设置与处理建议");
+        overviewServiceAnomalyCard.setContentDescription("后台服务异常。" + health.detail
+                + "。点击查看保活设置与处理建议");
         overviewServiceAnomalyCard.setVisibility(View.VISIBLE);
     }
 

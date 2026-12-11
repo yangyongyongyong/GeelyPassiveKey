@@ -216,8 +216,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private long lastInteractiveResumeAtMs = 0L;
     private long lastInteractiveWakeAtMs = 0L;
     private long lastWakeUnavailableLogAtMs = 0L;
-    private int acceptedWakesWithoutAcl = 0;
-    private long lastWakeNoAclNoticeAtMs = 0L;
     private long lastUpdateAutoCheckAtMs = 0L;
     private volatile long lastZoneLogAtMs = 0L;
     private volatile long lastLearnAttemptAtMs = 0L;
@@ -377,8 +375,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public long lastSystemAuxScanAtWallMs;
         public boolean companionAssociated;
         public String companionAddressId = "none";
-        public String addressRotationHint = "";
-        public String wakeDeliveryHint = "";
     }
 
     /** 一次车控尝试只返回一个已发送 token 源和结果。 */
@@ -404,11 +400,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     /** 返回前台服务实例是否仍处于运行状态。 */
-    /** 同包内的助手入口只读当前实例；不向外部应用暴露服务对象。 */
-    static PassiveKeyService current() {
-        return instance;
-    }
-
     public static boolean isRunning() {
         return running;
     }
@@ -421,7 +412,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         instance = this;
         DiagnosticLog.initialize(this);
         serviceRun = DiagnosticLog.serviceStarted();
-        AssistantAppFunctionSupport.ensureEnabled(this);
         createNotificationChannel();
         try {
             startForeground(NOTIFICATION_ID, buildNotification("正在启动"));
@@ -585,8 +575,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.lastSystemAuxScanAtWallMs = lastSystemScanCallbackAtWallMs;
         status.companionAssociated = CompanionDeviceSupport.isAssociated(this);
         status.companionAddressId = CompanionDeviceSupport.associatedAddressId(this);
-        status.addressRotationHint = rotationHintText();
-        status.wakeDeliveryHint = wakeDeliveryHintText(now);
         status.notificationAccess = KeyNotificationBridgeService.isNotificationListenerEnabled(this);
         status.geelyInstalled = GeelyBridge.isGeelyInstalled(this);
         status.geelyConnected = geelyConnected;
@@ -968,18 +956,13 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (!GeelyBridge.isTargetInstalled(this, garage.brandMode, manualCarBrand)) {
             return "请先安装" + OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
         }
-        // 小组件通道不依赖官方 ACL 连接：它直接复用官方 Widget 的 PendingIntent 切换车锁。
-        // 用户反馈（ece4739f）在 ACL 从未建立、通知零投递时小组件 token 依然 ready，
-        // 旧逻辑在这里按 officialConnected 一票否决，导致小组件永远无法手动使用。
-        WidgetTokenPolicy.Route route = controlRoute(action, now);
+        WidgetTokenPolicy.Route route = isOfficialConnected()
+                ? controlRoute(action, now) : WidgetTokenPolicy.Route.NONE;
         if (route != WidgetTokenPolicy.Route.NONE) {
             if (now < nextManualControlAtMs) return "操作过于频繁，请等待两秒后重试";
             return "";
         }
-        // 小组件备用已启用且 token 就绪时，通知监听/官方通知缺失不应阻断手动控制。
-        boolean widgetCanServe = identityStore != null && identityStore.isWidgetFallbackEnabled()
-                && WidgetTokenBridge.hasLockToken();
-        if (!widgetCanServe && KeyNotificationBridgeService.isNotificationListenerEnabled(this)
+        if (KeyNotificationBridgeService.isNotificationListenerEnabled(this)
                 && !KeyNotificationBridgeService.isListenerConnected()) {
             KeyNotificationBridgeService.requestImmediateRecovery(this);
             long downMs = KeyNotificationBridgeService.getListenerDownDurationMs();
@@ -988,10 +971,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             }
             return "系统授权仍在，但通知桥接未绑定；请打开“授权与运行全检”修复";
         }
-        if (!widgetCanServe && !KeyNotificationBridgeService.isNotificationListenerEnabled(this)) {
-            return "请先开启本应用的通知使用权";
-        }
-        if (!widgetCanServe && !KeyNotificationBridgeService.isGeelyNotificationPresent()) {
+        if (!KeyNotificationBridgeService.isNotificationListenerEnabled(this)) return "请先开启本应用的通知使用权";
+        if (!KeyNotificationBridgeService.isGeelyNotificationPresent()) {
             if (isSystemCarConnectedWithoutOfficialNotification(now)) {
                 String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
                 return "蓝牙已连到车，但未收到" + officialName
@@ -2188,7 +2169,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         lastWakeAttemptAddress = ad.address;
         lastWakeAttemptAtMs = now;
         lastWakeAttemptAd = ad;
-        acceptedWakesWithoutAcl++;
         OfficialBrandPolicy.Brand usedBrand = GeelyBridge.wakeAndConnect(
                 this, ad.scanResult, ad.carId(), garage.brandMode, carBrand);
         KeyNotificationBridgeService.requestFastRescan(this, KeyNotificationBridgeService.FAST_RESCAN_WINDOW_MS);
@@ -2795,19 +2775,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             cancelPendingControl("距离证据已失效或已进入禁控状态");
             return;
         }
-        // 小组件通道直接调用官方 Widget 的 PendingIntent，不依赖官方 ACL 连接就绪；
-        // 通知通道仍严格要求官方连接。二者用同一套安全门控（锁态新鲜 + 动作相反）。
-        boolean widgetReady = identityStore != null && identityStore.isWidgetFallbackEnabled()
-                && WidgetTokenBridge.hasLockToken()
-                && controlRoute(action, now) == WidgetTokenPolicy.Route.WIDGET;
-        if (!geelyConnected && !widgetReady) {
+        if (!geelyConnected) {
             recordPendingWait("WAIT_OFFICIAL", now);
             // 待发解锁要求本次会话优先完成官方连接；重试预算从当前等待重新起算，但ACL保护仍生效。
             wakeGate.renewForPendingUnlock(now);
             maybeWakeGeely(currentAd, now);
             return;
         }
-        if (!widgetReady && wakeGate.needsVerifiedEarlyPeer()) {
+        if (wakeGate.needsVerifiedEarlyPeer()) {
             // 仅新增首包路径等待本次唯一真实连接，不能沿用旧MAC把“通知在线”当作新身份验证。
             recordPendingWait("WAIT_VERIFIED_PEER", now);
             return;
@@ -4075,8 +4050,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 systemPeerConnectedAddress = addr;
             }
             wakeGate.onAclConnected(addr, now);
-            // 真实 ACL 建立后才算官方端接上了；重置连续未建连计数。
-            acceptedWakesWithoutAcl = 0;
             KeyNotificationBridgeService.requestFastRescan(this, KeyNotificationBridgeService.FAST_RESCAN_WINDOW_MS);
             scheduleAuthObserver(device);
             // ACL先于官方鉴权到达时只记录握手事实；官方就绪后再学习唯一可见GATT设备。
@@ -4593,34 +4566,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     /** 日志从源头只写身份指纹，任意自定义车名都不会被拼入文件。 */
-    /**
-     * 已学地址与当前主候选不一致且持续命中轮换线索时，首页给出可执行提示。
-     * 只读诊断，不影响扫描、唤醒或车控状态机。
-     */
-    /** 官方接受唤醒但始终零 ACL 时给出可执行提示；有真实 ACL 后自动清零。 */
-    private String wakeDeliveryHintText(long now) {
-        if (!WakeDeliveryPolicy.shouldWarn(acceptedWakesWithoutAcl)) return "";
-        if (!WakeDeliveryPolicy.canNotify(lastWakeNoAclNoticeAtMs, now)) return "";
-        lastWakeNoAclNoticeAtMs = now;
-        DiagnosticLog.event("Bridge", "WAKE_NO_ACL",
-                WakeDeliveryPolicy.diagnostic(acceptedWakesWithoutAcl));
-        return WakeDeliveryPolicy.hint();
-    }
-
-    private String rotationHintText() {
-        VehicleIdentity known = identity;
-        if (known == null || !VehicleLearningState.hasAddress(known.address)) return "";
-        GeelyAdvertisement observed = targetSelector.latestObserved();
-        if (observed == null) return "";
-        int rotated = targetSelector.sightingCount(observed);
-        if (!AddressRotationPolicy.shouldShowRotationHint(known.address, observed.address, rotated)) {
-            return "";
-        }
-        return AddressRotationPolicy.rotationHint(
-                DiagnosticLog.fingerprint(known.address),
-                DiagnosticLog.fingerprint(observed.address));
-    }
-
     private String identityDiagnostic() {
         VehicleIdentity known = identity;
         if (known == null) return "identity=none";

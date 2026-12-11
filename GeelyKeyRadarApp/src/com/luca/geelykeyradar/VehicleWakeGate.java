@@ -96,22 +96,12 @@ final class VehicleWakeGate<T extends VehicleBeacon> {
         float minimumRssi = strongIdentity && absenceGrant ? longAbsenceConnectMinRssi : normalConnectMinRssi;
         if (targets.isConnectionCooling(ad.address, ad.rssi, nowMs)) return result(Result.CANDIDATE_COOLDOWN);
         boolean selected = targets.isSelected(ad);
-        // 车机 MAC 轮换且广播不带车名时，厂商/VIN 稳定线索是唯一身份依据；
-        // 此类候选只允许进入官方鉴权，仍不授予 RSSI 测距资格。
-        boolean rotatedHint = AddressRotationPolicy.allowsRotatedHint(
-                ad.rssi, targets.rotationEvidence(known, ad, nowMs),
-                targets.sightingCount(ad), targets.observedSpanMs(ad, nowMs));
-        if (!rotatedHint && (ad.rssi < minimumRssi || ad.rssi >= 0)) return result(Result.WEAK_SIGNAL);
-        if (!rotatedHint && VehicleTargetSelector.isWeakUnverifiedGeelyAuto(known, ad)) {
-            return result(Result.WEAK_SIGNAL);
-        }
+        if (ad.rssi < minimumRssi || ad.rssi >= 0) return result(Result.WEAK_SIGNAL);
+        if (VehicleTargetSelector.isWeakUnverifiedGeelyAuto(known, ad)) return result(Result.WEAK_SIGNAL);
         earlyReason = targets.earlyConnectionReason(known, ad, advertisedName, nowMs);
         // 当前MAC已被普通选择，已学习本车主路径可立即连接，不应被-95强加第二道等待。
         if (selected && strongIdentity && "LEARNED_ADDRESS_FRESH".equals(earlyReason)) {
             earlyReason = "SELECTED_LEARNED_ADDRESS";
-        }
-        if (rotatedHint && "NO_FRESH_FULL_NAME".equals(earlyReason)) {
-            earlyReason = "ROTATED_STABLE_HINT";
         }
         if (absenceGrant && strongIdentity && ad.rssi < normalConnectMinRssi
                 && "NO_FRESH_FULL_NAME".equals(earlyReason)) {
@@ -121,8 +111,7 @@ final class VehicleWakeGate<T extends VehicleBeacon> {
         boolean earlyName = "FULL_NAME_VENDOR_TAIL".equals(earlyReason) || "FULL_NAME_FDFD_NEAR".equals(earlyReason);
         boolean earlyHint = "STABLE_HINT_HIGH_RSSI".equals(earlyReason);
         boolean longAbsenceBridge = "LONG_ABSENCE_STRONG_IDENTITY".equals(earlyReason)
-                || "SELECTED_LEARNED_ADDRESS".equals(earlyReason)
-                || "ROTATED_STABLE_HINT".equals(earlyReason);
+                || "SELECTED_LEARNED_ADDRESS".equals(earlyReason);
         if (firstLearning) {
             earlyReason = "FIRST_LEARNING_SELECTED";
             longAbsenceBridge = true;

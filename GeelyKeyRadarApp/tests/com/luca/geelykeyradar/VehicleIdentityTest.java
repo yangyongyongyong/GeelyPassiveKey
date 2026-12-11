@@ -13,25 +13,7 @@ public final class VehicleIdentityTest {
         geelyAutoNameIsDiscoveryOnly();
         trustedGattPeerLearnsArbitraryModelName();
         legacyPrefixAndHexValidation();
-        rotationNameTailNeedsFullNameAndMatchingTail();
         System.out.println("VehicleIdentityTest passed");
-    }
-
-    /** 无厂商签名的车机只能用完整 GeelyVehicle 名称+一致尾号作为轮换线索。 */
-    private static void rotationNameTailNeedsFullNameAndMatchingTail() {
-        VehicleIdentity identity = new VehicleIdentity(
-                "AA:00:00:00:00:09", "GeelyVehicle261", "61", "261", "", -1, 1000L);
-        VehicleBeacon rotated = beacon("BB:00:00:00:00:10", "GeelyVehicle261", "", 2000);
-        check(identity.rotationNameTailMatches(rotated), "完整名称+一致尾号应可作轮换线索");
-        VehicleBeacon other = beacon("BB:00:00:00:00:11", "GeelyVehicle999", "", 2000);
-        check(!identity.rotationNameTailMatches(other), "不同尾号不得作轮换线索");
-        VehicleBeacon unnamed = beacon("BB:00:00:00:00:12", "", "060200143435", 2000);
-        check(!identity.rotationNameTailMatches(unnamed), "无完整名称不得作轮换线索");
-        VehicleIdentity signedIdentity = new VehicleIdentity(
-                "AA:00:00:00:00:13", "GeelyVehicle261", "61", "261", "060200143435",
-                VehicleBeacon.COMPANY_ID_GEELY, 1000L);
-        check(!signedIdentity.rotationNameTailMatches(rotated),
-                "已有厂商签名时应走稳定签名路径，不用名称兜底");
     }
 
     /** 相同尾号和稳定厂商掩码也只到HINT，不能把发现线索伪装成全局唯一身份。 */
