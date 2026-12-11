@@ -18,7 +18,7 @@ final class ScanHealthPolicy {
     static final long IDLE_BACKOFF_STALE_MS = 180_000L;
     /** 息屏切换时若距上次回调已静默满 15 秒（或亮屏启动至今零回调），做一次轻量刷新防止 ROM 挂起。 */
     static final long SCREEN_OFF_REFRESH_STALE_MS = 15_000L;
-    static final long SCREEN_OFF_REFRESH_MIN_UPTIME_MS = 3_000L;
+    static final long SCREEN_OFF_REFRESH_MIN_UPTIME_MS = 15_000L;
     /** 亮屏/解锁后若当前扫描已静默满 8 秒才重建；刚启动不足 8 秒的扫描不再被打断。 */
     static final long INTERACTIVE_STALE_CALLBACK_MS = 8_000L;
     static final long RESTART_THROTTLE_MS = 25_000L;

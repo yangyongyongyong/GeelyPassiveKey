@@ -1,10 +1,11 @@
 package com.luca.geelykeyradar;
 
-/** 旁路 GATT 观察延迟的纯逻辑回归，确保只对明确近场解锁让路。 */
+/** 旁路 GATT 观察延迟的纯逻辑回归，确保只对明确近场解锁让路，并覆盖 MAC 轮换首包。 */
 public final class AuthObserverPolicyTest {
     public static void main(String[] args) {
         learnedNearUnlockYieldsToOfficialAuth();
         weakOrUnlearnedApproachKeepsDefaultObserver();
+        rotatedPeerFirstPacketYieldsWhenRawNotYetAuthorized();
         System.out.println("AuthObserverPolicyTest passed");
     }
 
@@ -32,6 +33,18 @@ public final class AuthObserverPolicyTest {
         check(AuthObserverPolicy.decide(true, true, -127, -75f).delayMs
                         == AuthObserverPolicy.DEFAULT_DELAY_MS,
                 "没有有效广播样本时不得按近场处理");
+    }
+
+    private static void rotatedPeerFirstPacketYieldsWhenRawNotYetAuthorized() {
+        int effective = AuthObserverPolicy.effectiveRssi(-127, -1L, -59, 1_100L);
+        check(effective == -59, "MAC 轮换后 lastRawRssi=-127 时必须回退采用唤醒首包 RSSI");
+        AuthObserverPolicy.Decision decision = AuthObserverPolicy.decide(true, true, effective, -75f);
+        check(decision.delayMs == AuthObserverPolicy.NEAR_UNLOCK_YIELD_MS,
+                "MAC 轮换且首包 -59 dBm 贴脸时必须让路给官方 V2 鉴权");
+        check(AuthObserverPolicy.effectiveRssi(-82, 500L, -64, 200L) == -64,
+                "后续同目标更强新鲜包到达时应取最新近场证据");
+        check(AuthObserverPolicy.effectiveRssi(-127, -1L, -59, 15_000L) == -127,
+                "超过 10 秒的陈旧首包不得触发近场让路");
     }
 
     private static void check(boolean condition, String message) {

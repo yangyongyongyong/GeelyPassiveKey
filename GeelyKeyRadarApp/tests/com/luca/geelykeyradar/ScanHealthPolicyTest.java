@@ -108,11 +108,11 @@ public final class ScanHealthPolicyTest {
                 "切入省电 BALANCED 后仍维持 180 秒离车退避");
 
         check(ScanHealthPolicy.shouldRefreshOnScreenOff(
-                        true, false, false, true, 100_000L, 95_000L, 80_000L),
-                "亮屏启动且至今未收包就转入息屏时，应刷新扫描防止 ROM 静默挂起");
+                        true, false, false, true, 110_000L, 95_000L, 80_000L),
+                "亮屏启动且静默满 15 秒才在息屏时刷新扫描，防止 ROM 静默挂起");
         check(!ScanHealthPolicy.shouldRefreshOnScreenOff(
-                        true, false, false, true, 96_000L, 95_000L, 80_000L),
-                "刚启动不足 3 秒的新扫描不立即刷新");
+                        true, false, false, true, 108_500L, 95_000L, 80_000L),
+                "刚启动不足 15 秒的新扫描不得在锁屏瞬间被打断重启");
         check(!ScanHealthPolicy.shouldRefreshOnScreenOff(
                         true, false, false, false, 100_000L, 90_000L, 95_000L),
                 "息屏态启动且近期已有回调时不需要额外刷新");

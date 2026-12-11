@@ -4,6 +4,7 @@ package com.luca.geelykeyradar;
 final class BluetoothCapabilityPolicy {
     static final String MATCH_AGGRESSIVE = "AGGRESSIVE";
     static final String MATCH_STICKY = "STICKY";
+    static final long SLOW_ADVERTISING_MEDIAN_MS = 1_500L;
 
     static final class Input {
         boolean le2mPhySupported;
@@ -12,6 +13,7 @@ final class BluetoothCapabilityPolicy {
         boolean offloadedScanBatchingSupported;
         boolean extendedAdvertisingSupported;
         boolean crowdedEnvironment;
+        long advertisingMedianMs;
     }
 
     static final class Result {
@@ -48,7 +50,7 @@ final class BluetoothCapabilityPolicy {
         if (!value.offloadedFilteringSupported) {
             advice.append("控制器不做过滤，车多时回调压力更大；保持现有精确 ScanFilter 并减少逐包工作。");
         } else {
-            advice.append("硬件过滤可用，车多时应让控制器先筛掉邻车。");
+            advice.append("硬件过滤可用，车多时由精确 ScanFilter 与单目标选择筛掉邻车。");
         }
         if (value.le2mPhySupported) {
             advice.append(" 连接后可实验 2M PHY，缩短鉴权往返。");
@@ -59,17 +61,14 @@ final class BluetoothCapabilityPolicy {
         if (value.extendedAdvertisingSupported) {
             advice.append(" 支持扩展广播，但只有车机实际使用该 PHY 时才需要调整。");
         }
-        String matchMode = value.crowdedEnvironment && value.offloadedFilteringSupported
-                ? MATCH_STICKY : MATCH_AGGRESSIVE;
-        if (MATCH_STICKY.equals(matchMode)) {
-            advice.append(" 车多场景建议 A/B 对比 STICKY（更稳但可能更慢）。");
-        }
-        return new Result(capabilities, advice.toString().trim(), matchMode,
+        advice.append(" 扫描匹配固定使用 AGGRESSIVE，避免慢广播车型在车旁罚站。");
+        return new Result(capabilities, advice.toString().trim(), MATCH_AGGRESSIVE,
                 value.le2mPhySupported);
     }
 
+    /** 统一固定使用 AGGRESSIVE，不再对外暴露或启用易丢首包的 STICKY。 */
     static String matchMode(boolean stableMode) {
-        return stableMode ? MATCH_STICKY : MATCH_AGGRESSIVE;
+        return MATCH_AGGRESSIVE;
     }
 
     private static String support(boolean supported) {

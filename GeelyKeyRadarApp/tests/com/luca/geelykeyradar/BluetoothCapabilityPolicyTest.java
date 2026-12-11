@@ -4,8 +4,7 @@ package com.luca.geelykeyradar;
 public final class BluetoothCapabilityPolicyTest {
     public static void main(String[] args) {
         capabilitiesAreReportedWithoutOverclaiming();
-        crowdedOnlySuggestsStickyWhenHardwareFilterExists();
-        matchModeIsExplicit();
+        alwaysKeepsAggressiveMatchModeEvenInCrowdedOrSlowEnvironments();
         System.out.println("BluetoothCapabilityPolicyTest passed");
     }
 
@@ -21,27 +20,18 @@ public final class BluetoothCapabilityPolicyTest {
         check(result.supports2mPhy(), "2M能力应可供GATT实验使用");
     }
 
-    private static void crowdedOnlySuggestsStickyWhenHardwareFilterExists() {
+    private static void alwaysKeepsAggressiveMatchModeEvenInCrowdedOrSlowEnvironments() {
         BluetoothCapabilityPolicy.Input input = new BluetoothCapabilityPolicy.Input();
         input.crowdedEnvironment = true;
         input.offloadedFilteringSupported = true;
-        check(BluetoothCapabilityPolicy.MATCH_STICKY.equals(
-                BluetoothCapabilityPolicy.evaluate(input).recommendedMatchMode),
-                "有硬件过滤且车多时才建议STICKY A/B");
-        input.offloadedFilteringSupported = false;
-        check(BluetoothCapabilityPolicy.MATCH_AGGRESSIVE.equals(
-                BluetoothCapabilityPolicy.evaluate(input).recommendedMatchMode),
-                "无硬件过滤时不应只靠STICKY");
-        input.crowdedEnvironment = false;
-        input.offloadedFilteringSupported = true;
-        check(BluetoothCapabilityPolicy.MATCH_AGGRESSIVE.equals(
-                BluetoothCapabilityPolicy.evaluate(input).recommendedMatchMode),
-                "非车多场景保持AGGRESSIVE");
-    }
-
-    private static void matchModeIsExplicit() {
-        check("STICKY".equals(BluetoothCapabilityPolicy.matchMode(true)), "稳定模式=STICKY");
-        check("AGGRESSIVE".equals(BluetoothCapabilityPolicy.matchMode(false)), "默认=AGGRESSIVE");
+        input.advertisingMedianMs = 1875L;
+        BluetoothCapabilityPolicy.Result result = BluetoothCapabilityPolicy.evaluate(input);
+        check(BluetoothCapabilityPolicy.MATCH_AGGRESSIVE.equals(result.recommendedMatchMode),
+                "车多或慢广播场景均必须保持 AGGRESSIVE，避免 STICKY 扣留首包");
+        check(BluetoothCapabilityPolicy.MATCH_AGGRESSIVE.equals(BluetoothCapabilityPolicy.matchMode(true)),
+                "即使传入历史开关也必须固定返回 AGGRESSIVE");
+        check(BluetoothCapabilityPolicy.MATCH_AGGRESSIVE.equals(BluetoothCapabilityPolicy.matchMode(false)),
+                "默认匹配模式必须为 AGGRESSIVE");
     }
 
     private static void check(boolean condition, String message) {

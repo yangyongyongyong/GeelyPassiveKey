@@ -35,6 +35,11 @@ final class CompanionAuxPolicy {
      * 系统代扫广播仅在主 ScanCallback 未启动或已超过鲜活窗口（>3s）未收包时接管处理，
      * 避免主回调正常活跃时两路抢占同一 ScanResult 的去重槽位导致丢失 RSSI 测距样本。
      */
+    /** 系统代扫仅作为主扫描停滞时的兜底唤醒输入，固定用 AGGRESSIVE，避免首包被 STICKY 扣留。 */
+    static boolean forceAggressiveSystemAuxMatchMode() {
+        return true;
+    }
+
     static boolean shouldProcessAuxResults(boolean primaryScanning, long lastPrimaryCallbackAtMs,
                                            long nowMonoMs, long activeCallbackGraceMs) {
         if (!primaryScanning || lastPrimaryCallbackAtMs <= 0L || nowMonoMs < lastPrimaryCallbackAtMs) {

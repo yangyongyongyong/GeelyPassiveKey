@@ -273,7 +273,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private CompletableFuture<CompatibilityCapture.Result> compatibilityCaptureFuture;
     private Set<String> gattBaselineAddresses = new HashSet<>();
     private long lastGattBaselineAtMs = 0L;
-    private boolean scanStabilityMode;
     private boolean try2mPhy;
     private String activeScanMatchMode = BluetoothCapabilityPolicy.MATCH_AGGRESSIVE;
     private BluetoothCapabilityPolicy.Result bluetoothCapabilities;
@@ -308,7 +307,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public boolean powerSaveAwayIdle;
         public String scanPowerMode = "LOW_LATENCY";
         public String scanMatchMode = "AGGRESSIVE";
-        public boolean scanStabilityMode;
         public boolean try2mPhy;
         public String bluetoothCapabilities = "";
         public String bluetoothCapabilityAdvice = "";
@@ -430,7 +428,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         blockWhenCharging = identityStore.isBlockWhenChargingEnabled();
         powerSaveEnabled = identityStore.isPowerSaveEnabled();
         unlockOnOfficialConnect = identityStore.isUnlockOnOfficialConnectEnabled();
-        scanStabilityMode = identityStore.isScanStabilityModeEnabled();
         try2mPhy = identityStore.isTry2mPhyEnabled();
         autoUnlock = identityStore.isAutoUnlockEnabled();
         autoLock = identityStore.isAutoLockEnabled();
@@ -596,7 +593,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.scanPowerMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
                 ? "BALANCED" : "LOW_LATENCY";
         status.scanMatchMode = activeScanMatchMode;
-        status.scanStabilityMode = scanStabilityMode;
         status.try2mPhy = try2mPhy;
         status.bluetoothCapabilities = bluetoothCapabilities == null
                 ? "" : bluetoothCapabilities.capabilityLine;
@@ -1443,21 +1439,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             DiagnosticLog.bridgeError("Scan", "BT_CAPABILITY_READ_ERROR", error);
         }
         input.crowdedEnvironment = targetSelector.size(SystemClock.elapsedRealtime()) > 1;
+        input.advertisingMedianMs = signalCadence.medianMs();
         bluetoothCapabilities = BluetoothCapabilityPolicy.evaluate(input);
         DiagnosticLog.event("Scan", "BT_CAPABILITIES",
                 "capabilities=" + bluetoothCapabilities.capabilityLine.replace(' ', '_')
                         + " advice=" + bluetoothCapabilities.advice.replace(' ', '_'));
-    }
-
-    /** 用户切换车多稳定模式：只改扫描匹配策略，不改阈值或车控安全门。 */
-    public void setScanStabilityMode(boolean enabled) {
-        scanStabilityMode = enabled;
-        identityStore.setScanStabilityModeEnabled(enabled);
-        DiagnosticLog.event("Scan", "MATCH_MODE_SETTING", "stable=" + enabled);
-        if (isScanning) {
-            stopBleScan();
-            startBleScan();
-        }
     }
 
     /** 用户切换 2M PHY 实验；下一次 GATT 连接生效，不支持时保持 1M。 */
@@ -1469,10 +1455,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 && bluetoothAdapter != null && bluetoothAdapter.isLe2MPhySupported()));
     }
 
+    /** 吉利/银河车机广播周期普遍 1~4 秒，扫描统一固定 AGGRESSIVE 以避免 STICKY 扣留首包。 */
     private int scanMatchMode() {
-        activeScanMatchMode = BluetoothCapabilityPolicy.matchMode(scanStabilityMode);
-        return BluetoothCapabilityPolicy.MATCH_STICKY.equals(activeScanMatchMode)
-                ? ScanSettings.MATCH_MODE_STICKY : ScanSettings.MATCH_MODE_AGGRESSIVE;
+        activeScanMatchMode = BluetoothCapabilityPolicy.matchMode(false);
+        return ScanSettings.MATCH_MODE_AGGRESSIVE;
     }
 
     /** 使用硬件过滤开启低延迟扫描，失败时保持过滤条件重试，避免息屏静默挂起。 */
@@ -1715,10 +1701,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (bleScanner == null) return;
         try {
             List<ScanFilter> filters = buildHardwareScanFilters(plan);
+            int auxMatchMode = CompanionAuxPolicy.forceAggressiveSystemAuxMatchMode()
+                    ? ScanSettings.MATCH_MODE_AGGRESSIVE : scanMatchMode();
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(mode)
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                    .setMatchMode(scanMatchMode())
+                    .setMatchMode(auxMatchMode)
                     .setReportDelay(0L)
                     .build();
             Intent callback = new Intent(this, SystemScanReceiver.class)
@@ -1734,6 +1722,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             activeAuxScanMode = mode;
             DiagnosticLog.event("Scan", "SYSTEM_AUX_START", "filters=" + filters.size()
                     + " filter_mode=" + plan.mode + " mode=" + mode
+                    + " match_mode=" + (auxMatchMode == ScanSettings.MATCH_MODE_AGGRESSIVE ? "AGGRESSIVE" : "STICKY")
                     + " companion_id=" + CompanionDeviceSupport.associatedAddressId(this));
         } catch (Throwable error) {
             systemScanActive = false;
@@ -3200,6 +3189,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     };
 
     private BluetoothDevice pendingAuthObserverDevice;
+    private long pendingAuthObserverScheduledAtMs;
+    private boolean pendingAuthObserverYielded;
     private final Runnable authObserverStartRunnable = new Runnable() {
         @Override
         public void run() {
@@ -3210,7 +3201,24 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 DiagnosticLog.detail("Gatt", "AUTH_OBSERVE_SKIPPED", "reason=official_connected");
                 return;
             }
-            maybeStartAuthObserver(dev, SystemClock.elapsedRealtime());
+            long now = SystemClock.elapsedRealtime();
+            if (!pendingAuthObserverYielded) {
+                AuthObserverPolicy.Decision recheck = decideAuthObserverForDevice(dev, now);
+                if (recheck.reason == AuthObserverPolicy.Reason.YIELD_TO_OFFICIAL_AUTH) {
+                    long elapsed = pendingAuthObserverScheduledAtMs > 0L
+                            ? Math.max(0L, now - pendingAuthObserverScheduledAtMs) : 0L;
+                    long remaining = Math.max(0L, recheck.delayMs - elapsed);
+                    if (remaining > 50L) {
+                        pendingAuthObserverDevice = dev;
+                        pendingAuthObserverYielded = true;
+                        handler.postDelayed(this, remaining);
+                        DiagnosticLog.detail("Gatt", "AUTH_OBSERVE_DEFERRED", "remaining_ms=" + remaining
+                                + " addr_id=" + DiagnosticLog.fingerprint(safeDeviceAddress(dev)));
+                        return;
+                    }
+                }
+            }
+            maybeStartAuthObserver(dev, now);
         }
     };
 
@@ -3231,14 +3239,51 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private void scheduleAuthObserver(BluetoothDevice device) {
         handler.removeCallbacks(authObserverStartRunnable);
         pendingAuthObserverDevice = device;
+        pendingAuthObserverScheduledAtMs = 0L;
+        pendingAuthObserverYielded = false;
         if (device == null || geelyConnected || gattAuthSuccessObserved || activeGatt != null) return;
+        long now = SystemClock.elapsedRealtime();
+        String addr = safeDeviceAddress(device);
+        int peerRssi = peerAdRssiForAuth(addr, now);
+        int effectiveRaw = AuthObserverPolicy.effectiveRssi(
+                lastRawRssi, age(now, lastSampleAtMs), peerRssi, peerAdAgeMsForAuth(addr, now));
         AuthObserverPolicy.Decision decision = AuthObserverPolicy.decide(
-                hasCompleteIdentity(), autoUnlock, lastRawRssi, unlockDbm);
+                hasCompleteIdentity(), autoUnlock, effectiveRaw, unlockDbm);
+        pendingAuthObserverScheduledAtMs = now;
+        pendingAuthObserverYielded = decision.reason == AuthObserverPolicy.Reason.YIELD_TO_OFFICIAL_AUTH;
         handler.postDelayed(authObserverStartRunnable, decision.delayMs);
         DiagnosticLog.detail("Gatt", "AUTH_OBSERVE_SCHEDULED", "delay_ms=" + decision.delayMs
-                + " reason=" + decision.reason + " raw=" + lastRawRssi
+                + " reason=" + decision.reason + " raw=" + effectiveRaw
+                + " last_raw=" + lastRawRssi + " peer_rssi=" + peerRssi
                 + " unlock_dbm=" + unlockDbm + " addr_id="
-                + DiagnosticLog.fingerprint(safeDeviceAddress(device)));
+                + DiagnosticLog.fingerprint(addr));
+    }
+
+    private AuthObserverPolicy.Decision decideAuthObserverForDevice(BluetoothDevice device, long now) {
+        String addr = safeDeviceAddress(device);
+        int peerRssi = peerAdRssiForAuth(addr, now);
+        int effectiveRaw = AuthObserverPolicy.effectiveRssi(
+                lastRawRssi, age(now, lastSampleAtMs), peerRssi, peerAdAgeMsForAuth(addr, now));
+        return AuthObserverPolicy.decide(hasCompleteIdentity(), autoUnlock, effectiveRaw, unlockDbm);
+    }
+
+    private int peerAdRssiForAuth(String addr, long now) {
+        GeelyAdvertisement evidence = peerEvidenceForAuth(addr, now);
+        return evidence != null ? evidence.rssi : -127;
+    }
+
+    private long peerAdAgeMsForAuth(String addr, long now) {
+        GeelyAdvertisement evidence = peerEvidenceForAuth(addr, now);
+        return evidence != null ? age(now, evidence.seenAtMs) : -1L;
+    }
+
+    private GeelyAdvertisement peerEvidenceForAuth(String addr, long now) {
+        GeelyAdvertisement evidence = !addr.isEmpty() ? targetSelector.evidenceFor(addr, now) : null;
+        if (evidence == null && !addr.isEmpty() && lastWakeAttemptAd != null
+                && addr.equalsIgnoreCase(lastWakeAttemptAd.address)) {
+            evidence = lastWakeAttemptAd;
+        }
+        return evidence;
     }
 
     private static String safeDeviceAddress(BluetoothDevice device) {

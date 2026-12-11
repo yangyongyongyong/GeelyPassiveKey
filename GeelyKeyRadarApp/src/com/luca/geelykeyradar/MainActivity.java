@@ -151,7 +151,6 @@ public class MainActivity extends Activity {
     private Button companionAuxButton;
     private TextView unlockTraceView;
     private TextView bluetoothCapabilityView;
-    private Switch scanStabilitySwitch;
     private Switch try2mPhySwitch;
     private TextView rangingDistanceView;
     private TextView rangingDetailView;
@@ -1027,22 +1026,10 @@ public class MainActivity extends Activity {
         maintenancePage.addView(unlockTraceCard, cardLp());
 
         LinearLayout capabilityCard = card();
-        capabilityCard.addView(text("蓝牙能力与车多 A/B", 16, COLOR_TEXT, Typeface.BOLD));
+        capabilityCard.addView(text("蓝牙能力与链路实验", 16, COLOR_TEXT, Typeface.BOLD));
         bluetoothCapabilityView = text("读取控制器能力…", 12, COLOR_MUTED, Typeface.NORMAL);
         bluetoothCapabilityView.setLineSpacing(dp(2), 1.08f);
         capabilityCard.addView(bluetoothCapabilityView, supportLp());
-        scanStabilitySwitch = switchToggle();
-        settingSwitches = true;
-        scanStabilitySwitch.setChecked(new VehicleIdentityStore(this).isScanStabilityModeEnabled());
-        settingSwitches = false;
-        scanStabilitySwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (settingSwitches) return;
-            if (service != null) service.setScanStabilityMode(isChecked);
-            else new VehicleIdentityStore(MainActivity.this).setScanStabilityModeEnabled(isChecked);
-            refreshUi();
-        });
-        addSwitchRow(capabilityCard, "车多稳定优先（实验）",
-                "把扫描匹配改为 STICKY；更稳但可能更慢，需用链路埋点 A/B", scanStabilitySwitch, false);
         try2mPhySwitch = switchToggle();
         settingSwitches = true;
         try2mPhySwitch.setChecked(new VehicleIdentityStore(this).isTry2mPhyEnabled());
@@ -2527,12 +2514,6 @@ public class MainActivity extends Activity {
             }
         }
         VehicleIdentityStore store = new VehicleIdentityStore(this);
-        if (scanStabilitySwitch != null) {
-            settingSwitches = true;
-            scanStabilitySwitch.setChecked(status != null
-                    ? status.scanStabilityMode : store.isScanStabilityModeEnabled());
-            settingSwitches = false;
-        }
         if (try2mPhySwitch != null) {
             settingSwitches = true;
             try2mPhySwitch.setChecked(status != null

@@ -8,6 +8,7 @@ public final class CompanionAuxPolicyTest {
         presenceIsWakeOnly();
         android16UsesAssociationId();
         auxOnlyProcessesWhenPrimaryStoppedOrStalled();
+        systemAuxAlwaysUsesAggressiveMatchMode();
         System.out.println("CompanionAuxPolicyTest passed");
     }
 
@@ -55,6 +56,11 @@ public final class CompanionAuxPolicyTest {
                 "主ScanCallback 超过3秒无回调时，系统代扫应接管处理");
         check(CompanionAuxPolicy.shouldProcessAuxResults(false, 9_500L, 10_000L, 3_000L),
                 "主ScanCallback 未运行时，系统代扫应接管处理");
+    }
+
+    private static void systemAuxAlwaysUsesAggressiveMatchMode() {
+        check(CompanionAuxPolicy.forceAggressiveSystemAuxMatchMode(),
+                "系统代扫必须固定使用 AGGRESSIVE，避免与主扫描一起被 STICKY 扣留首包");
     }
 
     private static void check(boolean condition, String message) {
