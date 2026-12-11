@@ -15,6 +15,9 @@ import android.os.PowerManager;
 final class PermissionStatus {
     static final String PREFS = "permission_guide_prefs";
     static final String KEY_VENDOR_BACKGROUND_CONFIRMED = "vendor_background_confirmed";
+    private static final long BG_RESTRICTION_CACHE_MS = 15_000L;
+    private static volatile BackgroundRestrictionPolicy.Input cachedBgInput;
+    private static volatile long cachedBgAtMonoMs;
     static final String KEY_ACTIVE_STEP = "active_step";
     static final String KEY_SKIPPED_STEPS = "skipped_steps";
     static final String KEY_NOTIFICATION_REQUESTED = "notification_requested";
@@ -79,6 +82,19 @@ final class PermissionStatus {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /** 服务主线程心跳诊断专用缓存版，避免每次扫描重建/心跳同步发起多次系统服务 Binder 调用。 */
+    static BackgroundRestrictionPolicy.Input readBackgroundRestrictionsCached(Context context) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        BackgroundRestrictionPolicy.Input cached = cachedBgInput;
+        if (cached != null && cachedBgAtMonoMs > 0L && (now - cachedBgAtMonoMs) < BG_RESTRICTION_CACHE_MS) {
+            return cached;
+        }
+        BackgroundRestrictionPolicy.Input fresh = readBackgroundRestrictions(context);
+        cachedBgInput = fresh;
+        cachedBgAtMonoMs = now;
+        return fresh;
     }
 
     /** 读取电池白名单之外仍可能冻结应用的系统状态；单项失败只标记未知。 */

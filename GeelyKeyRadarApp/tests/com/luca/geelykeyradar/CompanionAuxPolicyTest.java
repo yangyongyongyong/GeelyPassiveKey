@@ -7,6 +7,7 @@ public final class CompanionAuxPolicyTest {
         associationRequiresAndroid12AndFeature();
         presenceIsWakeOnly();
         android16UsesAssociationId();
+        auxOnlyProcessesWhenPrimaryStoppedOrStalled();
         System.out.println("CompanionAuxPolicyTest passed");
     }
 
@@ -45,6 +46,15 @@ public final class CompanionAuxPolicyTest {
                 "未关联不得观察");
         check(CompanionAuxPolicy.isPresenceWakeOnly(true),
                 "出现事件只用于唤醒，不直接车控");
+    }
+
+    private static void auxOnlyProcessesWhenPrimaryStoppedOrStalled() {
+        check(!CompanionAuxPolicy.shouldProcessAuxResults(true, 9_000L, 10_000L, 3_000L),
+                "主ScanCallback 3秒内活跃时，系统代扫不得抢占观察槽位");
+        check(CompanionAuxPolicy.shouldProcessAuxResults(true, 6_000L, 10_000L, 3_000L),
+                "主ScanCallback 超过3秒无回调时，系统代扫应接管处理");
+        check(CompanionAuxPolicy.shouldProcessAuxResults(false, 9_500L, 10_000L, 3_000L),
+                "主ScanCallback 未运行时，系统代扫应接管处理");
     }
 
     private static void check(boolean condition, String message) {

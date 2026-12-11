@@ -30,4 +30,16 @@ final class CompanionAuxPolicy {
     static boolean isPresenceWakeOnly(boolean associated) {
         return associated;
     }
+
+    /**
+     * 系统代扫广播仅在主 ScanCallback 未启动或已超过鲜活窗口（>3s）未收包时接管处理，
+     * 避免主回调正常活跃时两路抢占同一 ScanResult 的去重槽位导致丢失 RSSI 测距样本。
+     */
+    static boolean shouldProcessAuxResults(boolean primaryScanning, long lastPrimaryCallbackAtMs,
+                                           long nowMonoMs, long activeCallbackGraceMs) {
+        if (!primaryScanning || lastPrimaryCallbackAtMs <= 0L || nowMonoMs < lastPrimaryCallbackAtMs) {
+            return true;
+        }
+        return (nowMonoMs - lastPrimaryCallbackAtMs) > Math.max(500L, activeCallbackGraceMs);
+    }
 }

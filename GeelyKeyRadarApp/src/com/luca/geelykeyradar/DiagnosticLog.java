@@ -25,6 +25,14 @@ final class DiagnosticLog {
     private static volatile String appVersion = "unknown";
     private static volatile ProcessExitSummary latestExitSummary = ProcessExitSummary.none();
     private static long lastBridgeErrorAtMs;
+    private static volatile String lastProcessStageName = "";
+    private static volatile long lastProcessStageAtMs = 0L;
+    private static final java.util.concurrent.ExecutorService PROCESS_STAGE_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
+                Thread t = new Thread(task, "geely-proc-stage");
+                t.setDaemon(true);
+                return t;
+            });
 
     /** 每个进程初始化一次随机会话和本地脱敏盐，不写出偏好原文。 */
     static synchronized void initialize(Context context) {
@@ -149,8 +157,8 @@ final class DiagnosticLog {
                 int reason = exit.getReason();
                 ProcessStateSummaryCodec.State state = ProcessStateSummaryCodec.decode(
                         exit.getProcessStateSummary());
-                long stageAgeMs = state.isEmpty() ? -1L
-                        : Math.max(0L, SystemClock.elapsedRealtime() - state.monoMs);
+                long stageAgeMs = ProcessStateSummaryCodec.stageAgeAtExitMs(
+                        state, exit.getTimestamp());
                 return new ProcessExitSummary(true, reason, exitReason(reason),
                         exit.getTimestamp(), exit.getImportance(), "",
                         oneLine(exit.getDescription(), 160), state.stage, stageAgeMs);
@@ -320,18 +328,30 @@ final class DiagnosticLog {
                 + " process_stage_age_ms=" + summary.processStageAgeMs);
     }
 
-    /** 进程死亡前写入最多128字节的阶段摘要；不写MAC、VIN、账号或钥匙数据。 */
+    /** 进程死亡前异步节流写入最多128字节阶段摘要，避免高频广播回调在主线程同步阻塞 Binder。 */
     static void setProcessStage(Context context, String stage, String detail) {
-        if (context == null || Build.VERSION.SDK_INT < 30) return;
+        if (context == null || stage == null || stage.isEmpty() || Build.VERSION.SDK_INT < 30) return;
+        long nowMono = SystemClock.elapsedRealtime();
+        if (stage.equals(lastProcessStageName)
+                && lastProcessStageAtMs > 0L && (nowMono - lastProcessStageAtMs) < 5_000L) {
+            return;
+        }
+        lastProcessStageName = stage;
+        lastProcessStageAtMs = nowMono;
+        final Context app = context.getApplicationContext();
+        final long wallNow = System.currentTimeMillis();
         try {
-            ActivityManager manager = (ActivityManager) context.getApplicationContext()
-                    .getSystemService(Context.ACTIVITY_SERVICE);
-            if (manager == null) return;
-            ProcessStateSummaryCodec.State state = new ProcessStateSummaryCodec.State(
-                    stage, SystemClock.elapsedRealtime(), System.currentTimeMillis(), detail);
-            manager.setProcessStateSummary(ProcessStateSummaryCodec.encode(state));
+            PROCESS_STAGE_EXECUTOR.execute(() -> {
+                try {
+                    ActivityManager manager = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
+                    if (manager == null) return;
+                    ProcessStateSummaryCodec.State state = new ProcessStateSummaryCodec.State(
+                            stage, nowMono, wallNow, detail);
+                    manager.setProcessStateSummary(ProcessStateSummaryCodec.encode(state));
+                } catch (Throwable ignored) {
+                }
+            });
         } catch (Throwable ignored) {
-            // 诊断写入失败不能影响服务或车控。
         }
     }
 

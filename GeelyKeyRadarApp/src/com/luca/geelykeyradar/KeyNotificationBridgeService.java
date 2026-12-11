@@ -1122,10 +1122,18 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             }
             boolean found = best != null;
             if (found) {
-                lastSeenAtMs = SystemClock.elapsedRealtime();
-                parseSelectedNotification(best, bestScore);
-                DiagnosticLog.detail("Notification", "CANDIDATE_SELECTED",
-                        "id=" + best.getId() + " score=" + bestScore + " post_ms=" + best.getPostTime());
+                long nowMono = SystemClock.elapsedRealtime();
+                lastSeenAtMs = nowMono;
+                String key = best.getKey() == null ? "" : best.getKey();
+                boolean unchangedRecent = key.equals(lastParsedCandidateKey)
+                        && best.getPostTime() == lastParsedCandidatePostTime
+                        && bestScore == lastParsedCandidateScore
+                        && lastParsedAtMs > 0L && (nowMono - lastParsedAtMs) < 250L;
+                if (!unchangedRecent) {
+                    parseSelectedNotification(best, bestScore);
+                    DiagnosticLog.detail("Notification", "CANDIDATE_SELECTED",
+                            "id=" + best.getId() + " score=" + bestScore + " post_ms=" + best.getPostTime());
+                }
             }
             if (!found) {
                 notificationEpoch.removeCurrent();

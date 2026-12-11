@@ -34,6 +34,7 @@ public final class VehicleWakeGateTest {
         pureFdfdNamedVehicleWakesOnNearPacket();
         distantOtherGeelyAutoIgnoredWhileNearRotatedAllowed();
         renewForPendingUnlockPreservesThrottleAndAclGrace();
+        expiredEarlyAttemptClearsWaitVerifiedEarlyPeer();
         System.out.println("VehicleWakeGateTest passed");
     }
 
@@ -633,6 +634,20 @@ public final class VehicleWakeGateTest {
         check(gate.claim(near, learned, true, false, true, 12_100L)
                         == VehicleWakeGate.Result.WAIT_ACL_AUTH,
                 "续期不得清除已有 ACL 握手保护");
+    }
+
+    /** 未知首包唤醒预算过期后，必须清除 waitVerifiedEarlyPeer，不能永久锁死后续已学本车或官方自动连接。 */
+    private static void expiredEarlyAttemptClearsWaitVerifiedEarlyPeer() {
+        VehicleIdentity learned = known();
+        VehicleTargetSelector<VehicleBeacon> targets = new VehicleTargetSelector<>();
+        VehicleWakeGate<VehicleBeacon> gate = new VehicleWakeGate<>(targets);
+        VehicleBeacon earlyRotated = named(NEW, -74, 1_000L, CHANGED_PREFIX);
+        targets.observe(earlyRotated, 1_000L);
+        check(gate.claim(earlyRotated, learned, true, false, true, 1_000L)
+                == VehicleWakeGate.Result.SEND_EARLY_NAME, "先触发一次非主候选首包");
+        check(gate.needsVerifiedEarlyPeer(), "在途期间应等待连接验证");
+        check(NEW.equals(gate.maintain(learned, 13_500L)), "12秒超时后应淘汰早先未成功的尝试");
+        check(!gate.needsVerifiedEarlyPeer(), "早先尝试过期清除后，不得继续卡死 waitVerifiedEarlyPeer");
     }
 
     /** 新建独立首包场景，避免失败冷却或上一个候选污染反例。 */

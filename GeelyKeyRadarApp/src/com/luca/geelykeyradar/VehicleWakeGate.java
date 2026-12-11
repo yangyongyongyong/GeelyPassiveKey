@@ -144,6 +144,9 @@ final class VehicleWakeGate<T extends VehicleBeacon> {
             activeAddress = ad.address;
             startedAtMs = targets.noteConnectionAttempt(ad.address, nowMs);
             attempts = 0;
+            if (learnedAddress) {
+                waitVerifiedEarlyPeer = false;
+            }
         }
         lastAttemptAtMs = nowMs;
         lastWakeAd = ad;
@@ -167,6 +170,7 @@ final class VehicleWakeGate<T extends VehicleBeacon> {
             if (hasRecentAcl(expired, nowMs)) protectedAclAddress = expired;
             targets.failConnectionAttempt(expired, nowMs);
             clearAttempt();
+            waitVerifiedEarlyPeer = false;
             lastReason = "CONNECTION_BUDGET_EXPIRED";
             return expired;
         }

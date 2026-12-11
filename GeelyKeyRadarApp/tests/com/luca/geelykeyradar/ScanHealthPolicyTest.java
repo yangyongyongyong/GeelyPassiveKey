@@ -116,6 +116,17 @@ public final class ScanHealthPolicyTest {
         check(!ScanHealthPolicy.shouldRefreshOnScreenOff(
                         true, false, false, false, 100_000L, 90_000L, 95_000L),
                 "息屏态启动且近期已有回调时不需要额外刷新");
+
+        // 低延迟连续多次零回调后应自动拉长退避（45s -> 90s -> 180s），避免全天离线空转抢占扫描配额
+        check(ScanHealthPolicy.evaluate(true, false, false, false, false, true,
+                        base + 89_999L, base, base - 60_000L, base, 4) == ScanHealthPolicy.Action.NONE,
+                "连续4次仍零回调时未满90秒不得重启");
+        check(ScanHealthPolicy.evaluate(true, false, false, false, false, true,
+                        base + 90_000L, base, base - 60_000L, base, 4) == ScanHealthPolicy.Action.RESTART,
+                "连续4次仍零回调满90秒才巡检一次");
+        check(ScanHealthPolicy.evaluate(true, false, false, false, false, true,
+                        base + 179_999L, base, base - 60_000L, base, 6) == ScanHealthPolicy.Action.NONE,
+                "连续6次仍零回调时应降到180秒退避");
     }
 
     private static void check(boolean condition, String message) {

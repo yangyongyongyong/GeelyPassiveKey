@@ -9,6 +9,7 @@ public final class ProcessStateSummaryCodecTest {
         truncatesToPublicLimit();
         rejectsMalformedWithoutThrowing();
         emptyStateProducesNoPayload();
+        stageAgeAtExitUsesExitWallTime();
         System.out.println("ProcessStateSummaryCodecTest passed");
     }
 
@@ -48,6 +49,17 @@ public final class ProcessStateSummaryCodecTest {
     private static void emptyStateProducesNoPayload() {
         check(ProcessStateSummaryCodec.encode(ProcessStateSummaryCodec.State.empty()).length == 0,
                 "空状态不写系统摘要");
+    }
+
+    private static void stageAgeAtExitUsesExitWallTime() {
+        ProcessStateSummaryCodec.State state = new ProcessStateSummaryCodec.State(
+                "ADV_CALLBACK", 10_000L, 1_700_000_000_000L, "rssi=-68");
+        check(ProcessStateSummaryCodec.stageAgeAtExitMs(state, 1_700_000_045_000L) == 45_000L,
+                "死亡前阶段停留时长必须按退出墙钟时间计算");
+        check(ProcessStateSummaryCodec.stageAgeAtExitMs(state, 1_699_999_000_000L) == -1L,
+                "时钟回拨或异常时间应返回 -1");
+        check(ProcessStateSummaryCodec.stageAgeAtExitMs(state, 1_700_200_000_000L) == -1L,
+                "跨天陈旧状态应返回 -1");
     }
 
     private static void check(boolean condition, String message) {

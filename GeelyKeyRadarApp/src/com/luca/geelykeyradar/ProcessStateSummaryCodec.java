@@ -65,6 +65,15 @@ final class ProcessStateSummaryCodec {
         return new State(parts[1], mono, wall, detail);
     }
 
+    /** 计算进程死亡时刻距最后一次阶段写入的真实停留时长；跨重启或时钟回拨时返回 -1。 */
+    static long stageAgeAtExitMs(State state, long exitWallMs) {
+        if (state == null || state.isEmpty() || state.wallMs <= 0L || exitWallMs < state.wallMs) {
+            return -1L;
+        }
+        long age = exitWallMs - state.wallMs;
+        return age <= 24L * 60L * 60L * 1000L ? age : -1L;
+    }
+
     /** 界面/日志用：阶段、相对现在多久、墙钟时间和短说明。 */
     static String display(State state, long nowMonoMs) {
         if (state == null || state.isEmpty()) return "none";

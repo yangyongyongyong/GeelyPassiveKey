@@ -36,6 +36,7 @@ final class PassiveKeyLogic {
     static final long SIGNAL_LOST_INHIBIT_MS = 10000L;
     static final long CONTROL_FAILURE_COOLDOWN_MS = 5000L;
     static final long RETURN_NEAR_CONFIRM_MS = 1000L;
+    static final float POCKET_RETURN_MIN_ABOVE_LOCK_DBM = 5.0f;
     static final float EARLY_DEPARTURE_DROP_DBM = 6.0f;
     // 官方连接可能持续数分钟。只有深谷后强信号返回，才把同一连接视为下一次靠近。
     static final long RELOCK_RECOVERY_QUIET_MS = 60_000L;
@@ -227,7 +228,7 @@ final class PassiveKeyLogic {
             earlyApproachPeakDbm = Float.isNaN(earlyApproachPeakDbm)
                     ? distanceDbm : Math.max(earlyApproachPeakDbm, distanceDbm);
         }
-        if (returnConfirmationRequired && !confirmReturn(distanceDbm, nearGuard, nowMs, driving)) {
+        if (returnConfirmationRequired && !confirmReturn(approachDbm, distanceDbm, nearGuard, nowMs, driving)) {
             return sampleDecision(Action.NONE, driving ? "DRIVING_OR_WIRED_BLOCK" : "RETURN_CONFIRMATION", nowMs);
         }
 
@@ -423,18 +424,27 @@ final class PassiveKeyLogic {
     synchronized Action onOfficialConnected(long nowMs, boolean driving, boolean autoUnlock,
                                             boolean immediateUnlockOnConnect,
                                             boolean verifiedNearApproach) {
+        boolean disconnectedBeforeConnect = officialDisconnectedAtMs > 0L;
         officialDisconnectedAtMs = 0L;
         if (manualLockLatched) {
             return officialDecision(Action.NONE, "MANUAL_LOCK_LATCHED", nowMs);
         }
-        if (pendingAction != Action.NONE || returnConfirmationRequired) {
-            return officialDecision(Action.NONE, pendingAction != Action.NONE
-                    ? "CONTROL_PENDING" : "RETURN_CONFIRMATION", nowMs);
+        if (pendingAction != Action.NONE) {
+            return officialDecision(Action.NONE, "CONTROL_PENDING", nowMs);
         }
         boolean freshSample = lastSampleAtMs > 0L && (nowMs - lastSampleAtMs) <= SIGNAL_STALE_MS;
         boolean freshFar = freshSample && lastDistanceDbm <= lockDbm;
         if (freshFar) {
             return officialDecision(Action.NONE, "FRESH_FAR_SIGNAL", nowMs);
+        }
+        if (returnConfirmationRequired) {
+            boolean cooldownPassed = lastSentActionAtMs == 0L
+                    || (nowMs - lastSentActionAtMs) >= UNLOCK_COOLDOWN_MS;
+            if (disconnectedBeforeConnect && cooldownPassed) {
+                rearm();
+            } else {
+                return officialDecision(Action.NONE, "RETURN_CONFIRMATION", nowMs);
+            }
         }
         if (driving) {
             if (immediateUnlockOnConnect) {
@@ -729,9 +739,17 @@ final class PassiveKeyLogic {
         resetLockDwell();
     }
 
-    /** 锁后或失败预算耗尽后，未补偿近场持续一秒才接受真实返回，阈值附近抖动不算新接近。 */
-    private boolean confirmReturn(float distanceDbm, float nearGuard, long nowMs, boolean driving) {
-        if (driving || distanceDbm < nearGuard) {
+    /**
+     * 锁后或失败预算耗尽后，近场持续一秒才接受真实返回。
+     * 允许口袋遮挡补偿已达解锁阈值且真实信号已明显脱离上锁边界（>= lockDbm + 5dB）的折返通过确认，
+     * 同时继续拦截上锁阈值边缘（如 lockDbm+1dB）的口袋补偿抖动。
+     */
+    private boolean confirmReturn(float approachDbm, float distanceDbm, float nearGuard,
+                                  long nowMs, boolean driving) {
+        boolean rawNear = distanceDbm >= nearGuard;
+        boolean pocketNear = approachDbm >= unlockDbm
+                && distanceDbm >= (lockDbm + POCKET_RETURN_MIN_ABOVE_LOCK_DBM);
+        if (driving || (!rawNear && !pocketNear)) {
             resetReturnConfirmation();
             return false;
         }
@@ -754,31 +772,40 @@ final class PassiveKeyLogic {
         returnNearSamples = 0;
     }
 
-    /** 官方持续连接时，只有解锁后静置至少60秒、跌破解锁阈值2dB，再恢复并上升8dB才补发。 */
+    /** 官方持续连接时，只有解锁后静置至少60秒、跌破解锁阈值2dB，再恢复并上升8dB且已有明确锁态才补发。 */
     private Action evaluateRelockRecovery(float approachDbm, float distanceDbm, long nowMs,
                                           boolean driving, boolean autoUnlock, boolean confirmedLocked) {
-        if (!confirmedLocked) {
-            resetRelockRecoveryEvidence(relockRecoveryUsed);
-            return relockDecision(Action.NONE, "CONFIRMED_LOCK_STATE_REQUIRED", nowMs);
-        }
         if (driving || !autoUnlock || pendingAction != Action.NONE || relockRecoveryUsed
                 || lastUnlockSentAtMs == 0L || unlockRequests >= MAX_REQUESTS_PER_ACTION) {
             resetRelockRecoveryConfirmation();
-            return Action.NONE;
+            return confirmedLocked ? Action.NONE
+                    : relockDecision(Action.NONE, "CONFIRMED_LOCK_STATE_REQUIRED", nowMs);
         }
-        if (nowMs - lastUnlockSentAtMs < RELOCK_RECOVERY_QUIET_MS) return Action.NONE;
+        if (nowMs - lastUnlockSentAtMs < RELOCK_RECOVERY_QUIET_MS) {
+            return confirmedLocked ? Action.NONE
+                    : relockDecision(Action.NONE, "CONFIRMED_LOCK_STATE_REQUIRED", nowMs);
+        }
 
         float dipThreshold = unlockDbm - RELOCK_RECOVERY_DIP_DBM;
         if (Float.isNaN(relockRecoveryDipDbm)) {
             if (distanceDbm <= dipThreshold) {
                 relockRecoveryDipDbm = distanceDbm;
-                relockDecision(Action.NONE, "RELOCK_RECOVERY_ARMED", nowMs);
+                if (confirmedLocked) {
+                    relockDecision(Action.NONE, "RELOCK_RECOVERY_ARMED", nowMs);
+                }
             }
-            return Action.NONE;
+            return confirmedLocked ? Action.NONE
+                    : relockDecision(Action.NONE, "CONFIRMED_LOCK_STATE_REQUIRED", nowMs);
         }
         if (distanceDbm < relockRecoveryDipDbm) {
             relockRecoveryDipDbm = distanceDbm;
-            relockDecision(Action.NONE, "RELOCK_RECOVERY_ARMED", nowMs);
+            if (confirmedLocked) {
+                relockDecision(Action.NONE, "RELOCK_RECOVERY_ARMED", nowMs);
+            }
+        }
+        if (!confirmedLocked) {
+            resetRelockRecoveryConfirmation();
+            return relockDecision(Action.NONE, "CONFIRMED_LOCK_STATE_REQUIRED", nowMs);
         }
 
         if (distanceDbm < unlockDbm || approachDbm < unlockDbm) {

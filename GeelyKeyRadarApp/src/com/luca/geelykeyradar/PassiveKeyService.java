@@ -165,6 +165,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private int consecutiveScanFailures = 0;
     private PendingIntent systemScanPendingIntent;
     private boolean systemScanActive;
+    private String activeAuxScanPlanKey = "";
+    private int activeAuxScanMode = -1;
+    private long lastSystemAuxCallbackAtMonoMs = 0L;
     private volatile long lastSystemScanCallbackAtWallMs = 0L;
     private long nextSystemAuxRetryAtMs = 0L;
     private long nextScanRetryAtMs = 0L;
@@ -1532,7 +1535,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             DiagnosticLog.detail("Scan", "SCAN_START", "filters=" + filters.size() + " filter_mode=" + plan.mode
                     + " mode=" + modeLabel + " report_delay_ms=0 " + environmentDiagnostic());
             appendDiagnostic("开始硬件过滤扫描(" + modeLabel + ") · " + plan.mode);
-            startSystemAuxScan();
+            syncSystemAuxScan(plan, androidScanMode, now);
             updateNotificationIfNeeded(true);
         } catch (SecurityException se) {
             appendLog("蓝牙扫描权限不足: " + se.getMessage());
@@ -1614,6 +1617,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
 
     /** 停止当前扫描以及尚未执行的重配置，不遗留后台重启请求。 */
     private void stopBleScan() {
+        stopBleScan(false);
+    }
+
+    /** 仅停止主扫描或在配置/开关变化时连同系统代扫一并停止，避免看门狗重启把30秒扫描限频消耗翻倍。 */
+    private void stopBleScan(boolean keepSystemAux) {
         handler.removeCallbacks(restartScanRunnable);
         handler.removeCallbacks(refreshScanFiltersRunnable);
         boolean hadActiveScan = isScanning;
@@ -1626,7 +1634,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         isScanning = false;
         activeScanPlanKey = "";
         activeScanMode = "STOPPED";
-        stopSystemAuxScan();
+        if (!keepSystemAux) {
+            stopSystemAuxScan();
+        }
         if (hadActiveScan) {
             String reason = scanInterruptReason();
             lastScanInterruptedAtWallMs = System.currentTimeMillis();
@@ -1664,11 +1674,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         return "FILTER_OR_MODE_RECONFIGURE";
     }
 
-    /**
-     * 启动系统代扫 PendingIntent（API 26+）。它和主扫描并行，广播到达时即使主回调停滞，
-     * 系统也能把真实 ScanResult 送到本应用。
-     */
-    private void startSystemAuxScan() {
+    /** 仅在过滤计划或功耗模式真正变化且存在启动预算时更新系统代扫，不随健康重启重复占用扫描配额。 */
+    private void syncSystemAuxScan(VehicleScanPolicy.Plan plan, int androidScanMode, long now) {
         boolean permission = hasBluetoothPermission();
         boolean bluetoothOn = bluetoothAdapter != null && bluetoothAdapter.isEnabled();
         if (!CompanionAuxPolicy.shouldStartSystemScan(serviceEnabled, bluetoothOn,
@@ -1676,14 +1683,38 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             stopSystemAuxScan();
             return;
         }
-        if (systemScanActive || bleScanner == null) return;
+        if (plan == null) plan = buildDesiredScanPlan();
+        if (systemScanActive && plan.key.equals(activeAuxScanPlanKey) && androidScanMode == activeAuxScanMode) {
+            return;
+        }
+        long delay = SCAN_RESTART_BUDGET.delayMs(now);
+        if (delay > 0L) {
+            nextSystemAuxRetryAtMs = Math.max(nextSystemAuxRetryAtMs, now + delay);
+            return;
+        }
+        if (systemScanActive) {
+            stopSystemAuxScan();
+        }
+        startSystemAuxScanWithPlan(plan, androidScanMode, now);
+    }
+
+    /**
+     * 启动系统代扫 PendingIntent（API 26+）。它作为主扫描停滞时的第二路广播输入，
+     * 共用 SCAN_RESTART_BUDGET，避免双路同时重注册触发 Android 30秒5次扫描限频。
+     */
+    private void startSystemAuxScan() {
+        long now = SystemClock.elapsedRealtime();
+        VehicleScanPolicy.Plan plan = buildDesiredScanPlan();
+        PowerSavePolicy.ScanPowerMode power = desiredScanPowerMode(now);
+        int mode = power == PowerSavePolicy.ScanPowerMode.BALANCED
+                ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
+        syncSystemAuxScan(plan, mode, now);
+    }
+
+    private void startSystemAuxScanWithPlan(VehicleScanPolicy.Plan plan, int mode, long now) {
+        if (bleScanner == null) return;
         try {
-            long now = SystemClock.elapsedRealtime();
-            VehicleScanPolicy.Plan plan = buildDesiredScanPlan();
             List<ScanFilter> filters = buildHardwareScanFilters(plan);
-            PowerSavePolicy.ScanPowerMode power = desiredScanPowerMode(now);
-            int mode = power == PowerSavePolicy.ScanPowerMode.BALANCED
-                    ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(mode)
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
@@ -1695,24 +1726,31 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
             PendingIntent pending = PendingIntent.getBroadcast(this, 0x5359, callback, flags);
+            SCAN_RESTART_BUDGET.started(now);
             bleScanner.startScan(filters, settings, pending);
             systemScanPendingIntent = pending;
             systemScanActive = true;
+            activeAuxScanPlanKey = plan.key;
+            activeAuxScanMode = mode;
             DiagnosticLog.event("Scan", "SYSTEM_AUX_START", "filters=" + filters.size()
                     + " filter_mode=" + plan.mode + " mode=" + mode
                     + " companion_id=" + CompanionDeviceSupport.associatedAddressId(this));
         } catch (Throwable error) {
             systemScanActive = false;
             systemScanPendingIntent = null;
+            activeAuxScanPlanKey = "";
+            activeAuxScanMode = -1;
             DiagnosticLog.bridgeError("Scan", "SYSTEM_AUX_START_ERROR", error);
         }
     }
 
-    /** 停止系统代扫；主扫描重建时两路一起重建，避免留下不可见的旧 PendingIntent。 */
+    /** 停止系统代扫。 */
     private void stopSystemAuxScan() {
         PendingIntent pending = systemScanPendingIntent;
         systemScanActive = false;
         systemScanPendingIntent = null;
+        activeAuxScanPlanKey = "";
+        activeAuxScanMode = -1;
         if (pending == null) return;
         try {
             BluetoothLeScanner scanner = bluetoothAdapter != null
@@ -1724,7 +1762,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
     }
 
-    /** 系统代扫广播回到本应用：只做发现/唤醒，不直接产生解锁或上锁。 */
+    /** 系统代扫广播回到本应用：主回调停滞时完整接入候选、测距与唤醒流水线；主回调活跃时不抢占去重槽位。 */
     static void handleSystemScanResults(Context context, List<ScanResult> results) {
         PassiveKeyService current = instance;
         if (current == null) {
@@ -1744,29 +1782,30 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     private void processSystemScanResults(List<ScanResult> results) {
-        if (!running || !serviceEnabled || results == null || results.isEmpty()) return;
+        if (!running || !serviceEnabled || compatibilityCaptureSession != null
+                || results == null || results.isEmpty()) {
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
         lastSystemScanCallbackAtWallMs = System.currentTimeMillis();
+        lastSystemAuxCallbackAtMonoMs = now;
+        if (!CompanionAuxPolicy.shouldProcessAuxResults(isScanning, lastScanCallbackAtMs, now, 3_000L)) {
+            return;
+        }
         int accepted = 0;
         for (ScanResult result : results) {
             if (result == null) continue;
-            long ageNanos = SystemClock.elapsedRealtimeNanos() - result.getTimestampNanos();
-            if (ageNanos < 0L || ageNanos > PassiveKeyLogic.SIGNAL_STALE_MS * 1_000_000L) continue;
+            long scanNanos = result.getTimestampNanos();
+            long ageNanos = SystemClock.elapsedRealtimeNanos() - scanNanos;
+            if (scanNanos <= 0L || ageNanos < 0L
+                    || ageNanos > PassiveKeyLogic.SIGNAL_STALE_MS * 1_000_000L) {
+                continue;
+            }
             GeelyAdvertisement ad = GeelyAdvertisement.from(result);
             if (ad == null) continue;
-            if (!targetSelector.observe(ad, now)) continue;
-            VehicleIdentity.Match match = identity == null
-                    ? VehicleIdentity.Match.HINT : identity.match(ad);
-            if (match == VehicleIdentity.Match.NONE || match == VehicleIdentity.Match.CONFLICT) continue;
-            GeelyAdvertisement primary = choosePrimaryCandidate(now);
-            if (primary == null || !primary.address.equalsIgnoreCase(ad.address)) continue;
-            traceAdvertisement(ad, true);
-            signalCadence.record(ad.seenAtNanos);
-            currentAd = ad;
-            lastTargetAdvertAtMs = Math.max(lastTargetAdvertAtMs, ad.seenAtMs);
-            lastVehicleSignalAtMs = Math.max(lastVehicleSignalAtMs, ad.seenAtMs);
-            maybeWakeGeely(ad, now, ad.advertisedName);
-            accepted++;
+            if (processAdvertisement(result, ad, now, true)) {
+                accepted++;
+            }
         }
         DiagnosticLog.event("Scan", "SYSTEM_AUX_CALLBACK",
                 "results=" + results.size() + " accepted=" + accepted
@@ -1823,67 +1862,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 return;
             }
             recordBroadcastPeriodEvent(ad, now);
-            if (!targetSelector.observe(ad, now)) {
-                diagnostics.increment("scan_duplicate");
-                return;
-            }
-            VehicleIdentity.Match match;
-            if (!geelyConnected && wakeGate.activeAddress().isEmpty()
-                    && garage != null && !garage.isExplicitLearning()
-                    && !garage.activeProfiles().isEmpty()) {
-                VehicleGarage.MatchResult matched = garage.matchBest(ad);
-                if (matched == null) {
-                    match = VehicleIdentity.Match.NONE;
-                } else {
-                    if (activeProfile == null || !matched.profile.id.equals(activeProfile.id)) {
-                        activeProfile = matched.profile;
-                        identity = matched.profile.identity;
-                        resetMeasurementTarget(identity != null ? identity.address : "", now);
-                        DiagnosticLog.event("Garage", "PROFILE_SWITCH",
-                                "profile_id=" + activeProfile.id + " brand=" + activeProfile.brand
-                                        + " match=" + matched.match);
-                    }
-                    match = matched.match;
-                }
-            } else {
-                match = identity == null ? VehicleIdentity.Match.HINT : identity.match(ad);
-            }
-            if (match == VehicleIdentity.Match.NONE || match == VehicleIdentity.Match.CONFLICT) {
-                diagnostics.increment("scan_other_vehicle");
-                recordScanMatch(ad, match.name(), now);
-                return;
-            }
-            if (powerSaveEnabled && activeScanPowerMode != ScanSettings.SCAN_MODE_LOW_LATENCY) {
-                lastTargetAdvertAtMs = Math.max(lastTargetAdvertAtMs, now);
-                lastVehicleSignalAtMs = Math.max(lastVehicleSignalAtMs, now);
-                syncScanPowerModeIfNeeded(now, true);
-            }
-            recordFirstCandidate(ad, match, now);
-            if (liveTrace.lastAt(LiveActivityTrace.Step.SCAN_FOUND) == 0L
-                    || now - liveTrace.lastAt(LiveActivityTrace.Step.SCAN_FOUND) > 12000L) {
-                liveTrace.add(LiveActivityTrace.Step.SCAN_FOUND, now, "RSSI " + ad.rssi + " dBm");
-            }
-            GeelyAdvertisement primary = choosePrimaryCandidate(now);
-            if (primary == null || !primary.address.equalsIgnoreCase(ad.address)) {
-                // 名称确认只控制普通发现；强本车线索首包可先交官方，不保存地址、不送RSSI。
-                maybeWakeGeely(ad, now, ad.advertisedName);
-                diagnostics.increment("scan_non_primary");
-                recordScanMatch(ad, "NON_PRIMARY_" + match.name(), now);
-                return;
-            }
-
-            // 尚未学习本车时不再凭当前回调candidates.size()==1直接自动学习并接管。
-            // 先观察唯一主候选并交给官方鉴权；只有系统可见且已验证的真实连接能完成学习。
-            boolean trusted = targetSelector.authorizesRssi(identity, ad);
-            if (trusted) {
-                updateIdentityFromAdvertisement(ad, match);
-                lastObservedCarDevice = result.getDevice();
-                lastObservedBleMac = ad.address;
-            } else {
-                diagnostics.increment("scan_discovery_only");
-            }
-            recordScanMatch(ad, trusted ? match.name() : "DISCOVERY_" + match.name(), now);
-            handleTargetAdvertisement(ad, now);
+            processAdvertisement(result, ad, now, false);
         }
 
         /** 扫描失败时仅在缺少正常连接态样本时撤销驻留。 */
@@ -2048,8 +2027,78 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         lastSource = "";
     }
 
+    /** 主回调与系统代扫共用同一套匹配、多车切换、选主与测距触发流水线。 */
+    private boolean processAdvertisement(ScanResult result, GeelyAdvertisement ad, long now, boolean fromSystemAux) {
+        if (!targetSelector.observe(ad, now)) {
+            if (!fromSystemAux) diagnostics.increment("scan_duplicate");
+            return false;
+        }
+        VehicleIdentity.Match match;
+        if (!geelyConnected && wakeGate.activeAddress().isEmpty()
+                && garage != null && !garage.isExplicitLearning()
+                && !garage.activeProfiles().isEmpty()) {
+            VehicleGarage.MatchResult matched = garage.matchBest(ad);
+            if (matched == null) {
+                match = VehicleIdentity.Match.NONE;
+            } else {
+                if (activeProfile == null || !matched.profile.id.equals(activeProfile.id)) {
+                    activeProfile = matched.profile;
+                    identity = matched.profile.identity;
+                    resetMeasurementTarget(identity != null ? identity.address : "", now);
+                    DiagnosticLog.event("Garage", "PROFILE_SWITCH",
+                            "profile_id=" + activeProfile.id + " brand=" + activeProfile.brand
+                                    + " match=" + matched.match);
+                }
+                match = matched.match;
+            }
+        } else {
+            match = identity == null ? VehicleIdentity.Match.HINT : identity.match(ad);
+        }
+        if (match == VehicleIdentity.Match.NONE || match == VehicleIdentity.Match.CONFLICT) {
+            diagnostics.increment("scan_other_vehicle");
+            recordScanMatch(ad, match.name(), now);
+            return false;
+        }
+        if (powerSaveEnabled && activeScanPowerMode != ScanSettings.SCAN_MODE_LOW_LATENCY) {
+            lastTargetAdvertAtMs = Math.max(lastTargetAdvertAtMs, now);
+            lastVehicleSignalAtMs = Math.max(lastVehicleSignalAtMs, now);
+            syncScanPowerModeIfNeeded(now, true);
+        }
+        recordFirstCandidate(ad, match, now);
+        if (liveTrace.lastAt(LiveActivityTrace.Step.SCAN_FOUND) == 0L
+                || now - liveTrace.lastAt(LiveActivityTrace.Step.SCAN_FOUND) > 12000L) {
+            liveTrace.add(LiveActivityTrace.Step.SCAN_FOUND, now, "RSSI " + ad.rssi + " dBm");
+        }
+        GeelyAdvertisement primary = choosePrimaryCandidate(now);
+        if (primary == null || !primary.address.equalsIgnoreCase(ad.address)) {
+            // 名称确认只控制普通发现；强本车线索首包可先交官方，不保存地址、不送RSSI。
+            maybeWakeGeely(ad, now, ad.advertisedName);
+            diagnostics.increment("scan_non_primary");
+            recordScanMatch(ad, "NON_PRIMARY_" + match.name(), now);
+            return false;
+        }
+
+        // 尚未学习本车时不再凭当前回调candidates.size()==1直接自动学习并接管。
+        // 先观察唯一主候选并交给官方鉴权；只有系统可见且已验证的真实连接能完成学习。
+        boolean trusted = targetSelector.authorizesRssi(identity, ad);
+        if (trusted) {
+            updateIdentityFromAdvertisement(ad, match);
+            lastObservedCarDevice = result.getDevice();
+            lastObservedBleMac = ad.address;
+        } else {
+            diagnostics.increment("scan_discovery_only");
+        }
+        recordScanMatch(ad, trusted ? match.name() : "DISCOVERY_" + match.name(), now);
+        handleTargetAdvertisement(ad, now, fromSystemAux);
+        return true;
+    }
+
     /** 首帧先唤醒官方钥匙；连接态采样正常时不混入广播以免改变滤波频率。 */
     private void handleTargetAdvertisement(GeelyAdvertisement ad, long now) {
+        handleTargetAdvertisement(ad, now, false);
+    }
+
+    private void handleTargetAdvertisement(GeelyAdvertisement ad, long now, boolean fromSystemAux) {
         boolean trusted = targetSelector.authorizesRssi(identity, ad);
         boolean newAdvertisement = !ad.address.equalsIgnoreCase(lastHandledAdvertAddress)
                 || ad.seenAtNanos > lastHandledAdvertNanos;
@@ -2060,7 +2109,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         lastHandledAdvertAddress = ad.address;
         lastHandledAdvertNanos = ad.seenAtNanos;
-        traceAdvertisement(ad, false);
+        traceAdvertisement(ad, fromSystemAux);
         if (trusted) {
             diagnostics.increment("scan_accepted");
             lastAcceptedAdvertAtMs = ad.seenAtMs;
@@ -2081,7 +2130,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         refreshWakeLock(now);
         if (!geelyConnected) {
-            maybeWakeGeely(ad, now);
+            maybeWakeGeely(ad, now, ad.advertisedName);
         }
         if (!trusted) {
             // 候选只唤醒官方，不参与阈值、近场保护或身份学习；官方就绪后读取实际连接证据。
@@ -3201,18 +3250,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
     }
 
-    /** 短链路鉴权优先使用高连接优先级；2M PHY 仅在用户实验开关和控制器支持时请求。 */
+    /** 仅在官方鉴权完成且用户开启实验开关时尝试 2M PHY；不再在旁路 GATT 抢发 HIGH 优先级干扰官方链路。 */
     private void configureGattForLatency(BluetoothGatt gatt, String reason) {
         if (gatt == null) return;
-        try {
-            boolean requested = gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-            lastGattPriority = requested ? "HIGH" : "HIGH_REJECTED";
-            DiagnosticLog.event("Gatt", "PRIORITY_REQUEST", "priority=HIGH requested="
-                    + requested + " reason=" + reason);
-        } catch (Throwable error) {
-            lastGattPriority = "HIGH_ERROR";
-            DiagnosticLog.bridgeError("Gatt", "PRIORITY_REQUEST_ERROR", error);
-        }
         if (!try2mPhy || Build.VERSION.SDK_INT < 26 || bluetoothAdapter == null) return;
         try {
             if (!bluetoothAdapter.isLe2MPhySupported()) return;
@@ -3224,8 +3264,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
     }
 
-    /** 车控已交给官方端后恢复平衡参数，避免短时高优先级长期耗电。 */
+    /** 仅当之前请求过 HIGH 连接优先级时才恢复平衡参数，避免无意义链路参数协商。 */
     private void relaxGattPriority(String reason) {
+        if (!"HIGH".equals(lastGattPriority)) return;
         BluetoothGatt gatt = activeGatt;
         if (gatt == null || !gattConnected) return;
         try {
@@ -3508,7 +3549,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 gattReadPending = false;
                 traceStage(UnlockTrace.Stage.GATT_CONNECTED,
                         "status=" + status + " auth=" + authObservationActive);
-                configureGattForLatency(gatt, authObservationActive ? "auth_observe" : "rssi");
+                if (!authObservationActive && geelyConnected) {
+                    configureGattForLatency(gatt, "rssi");
+                }
                 if (authObservationActive && !geelyConnected) {
                     boolean discovering = gatt.discoverServices();
                     DiagnosticLog.event("Gatt", "AUTH_OBSERVE_CONNECTED", "discover=" + discovering
@@ -3708,10 +3751,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
      */
     private void runScanHealthWatchdog(long now, boolean forceInteractive) {
         boolean lowLatencyActive = activeScanPowerMode != ScanSettings.SCAN_MODE_BALANCED;
+        long effectiveCallbackAtMs = Math.max(lastScanCallbackAtMs, lastSystemAuxCallbackAtMonoMs);
         ScanHealthPolicy.Action action = ScanHealthPolicy.evaluate(
                 isScanning, isOfficialConnected(), compatibilityCaptureSession != null,
                 screenOn, forceInteractive, lowLatencyActive, now,
-                lastScanStartAtMs, lastScanCallbackAtMs, lastScanRestartAtMs,
+                lastScanStartAtMs, effectiveCallbackAtMs, lastScanRestartAtMs,
                 consecutiveStaleScanRestarts);
         if (action == ScanHealthPolicy.Action.NONE) return;
         lastScanRestartAtMs = now;
@@ -3723,7 +3767,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         appendDiagnostic("扫描回调看门狗：回调停滞，执行 " + action
                 + " · screen_on=" + screenOn + " forced=" + forceInteractive
                 + " stale_restarts=" + consecutiveStaleScanRestarts);
-        stopBleScan();
+        stopBleScan(true);
         if (action == ScanHealthPolicy.Action.HARD_RESET) {
             // 仅在真正收到 ScanCallback 后清零计数，保持离车零回调退避，避免每 10 秒重建触发系统限频。
             reinitializeBluetoothScanner();
@@ -4147,7 +4191,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         DiagnosticLog.event("Power", "SCAN_POWER_MODE_SWITCH",
                 "from=" + (activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY")
                         + " to=" + desired + " urgent=" + urgentUpgrade);
-        stopBleScan();
+        stopBleScan(true);
         startBleScan();
     }
 
@@ -4178,7 +4222,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         if (SCAN_RESTART_BUDGET.delayMs(now) > 0L) return;
         DiagnosticLog.event("Scan", "SCAN_SCREEN_OFF_REFRESH", scanDiagnostic(now, false));
-        stopBleScan();
+        stopBleScan(true);
         startBleScan();
     }
 
@@ -4521,7 +4565,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     + " power_save=" + (powerManager != null && powerManager.isPowerSaveMode())
                     + " battery_exempt=" + (powerManager != null && powerManager.isIgnoringBatteryOptimizations(getPackageName()))
                     + " bg=" + BackgroundRestrictionPolicy.evaluate(
-                            PermissionStatus.readBackgroundRestrictions(this)).shortLine.replace(' ', '_')
+                            PermissionStatus.readBackgroundRestrictionsCached(this)).shortLine.replace(' ', '_')
                     + " heap_used_kb=" + (runtime.totalMemory() - runtime.freeMemory()) / 1024L
                     + " identity_id=" + DiagnosticLog.fingerprint(identity == null ? "" : identity.stableKey())
                     + " learning_complete=" + hasCompleteIdentity()

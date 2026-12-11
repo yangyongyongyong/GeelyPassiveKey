@@ -10,9 +10,11 @@ final class ScanHealthPolicy {
 
     /** 后台首次停滞检查放宽到 30 秒，确保 30 秒滑窗内最多重建一次，远离 Android 5次/30秒 限频阈值。 */
     static final long STALE_CALLBACK_MS = 30_000L;
-    /** 活跃低延迟监听期（尚未切入省电 BALANCED）连续无回调退避上限：45 秒，避免短时离车返程等满 3 分钟。 */
+    /** 活跃低延迟监听期首次退避：45 秒，兼顾短时离车返程自愈。 */
     static final long ACTIVE_BACKOFF_STALE_MS = 45_000L;
-    /** 连续 RESTART+HARD_RESET 仍零回调且已切入省电离车态时，退避到 180 秒一次。 */
+    /** 低延迟模式下连续两轮硬重置（>=4次）仍零回调时，说明人已离车或协议栈持续无包，升级到 90 秒退避。 */
+    static final long EXTENDED_ACTIVE_BACKOFF_STALE_MS = 90_000L;
+    /** 连续 RESTART+HARD_RESET 仍零回调（省电离车态或低延迟连续>=6次无包）时，退避到 180 秒一次。 */
     static final long IDLE_BACKOFF_STALE_MS = 180_000L;
     /** 息屏切换时若距上次回调已静默满 15 秒（或亮屏启动至今零回调），做一次轻量刷新防止 ROM 挂起。 */
     static final long SCREEN_OFF_REFRESH_STALE_MS = 15_000L;
@@ -57,7 +59,9 @@ final class ScanHealthPolicy {
         if (!scanning || officialConnected || compatibilityCapture) return Action.NONE;
         long lastEvidenceAtMs = Math.max(scanStartedAtMs, lastCallbackAtMs);
         boolean idleBackedOff = consecutiveStaleRestarts >= HARD_RESET_AFTER_RESTARTS;
-        long backoffMs = lowLatencyActive ? ACTIVE_BACKOFF_STALE_MS : IDLE_BACKOFF_STALE_MS;
+        long backoffMs = !lowLatencyActive ? IDLE_BACKOFF_STALE_MS
+                : (consecutiveStaleRestarts >= 6 ? IDLE_BACKOFF_STALE_MS
+                : (consecutiveStaleRestarts >= 4 ? EXTENDED_ACTIVE_BACKOFF_STALE_MS : ACTIVE_BACKOFF_STALE_MS));
         long staleMs;
         if (forceInteractive) {
             staleMs = INTERACTIVE_STALE_CALLBACK_MS;

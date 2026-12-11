@@ -130,6 +130,10 @@ public final class BackgroundHealthPolicyTest {
 
         input.manufacturer = "OPPO";
         input.brand = "OPPO";
+        input.scanUptimeMs = BackgroundHealthPolicy.HEALTHY_RECOVERY_CLEAR_UPTIME_MS;
+        check(!BackgroundHealthPolicy.evaluate(input).isAnomaly(),
+                "本次连续扫描健康运行满 30 分钟后，旧的 o-kill 提示应自动消退");
+        input.scanUptimeMs = 10 * 60_000L;
         input.nowWallMs = input.previousExitAtWallMs
                 + BackgroundHealthPolicy.PROCESS_FREEZE_MAX_AGE_MS + 1L;
         check(!BackgroundHealthPolicy.evaluate(input).isAnomaly(),

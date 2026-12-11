@@ -53,6 +53,8 @@ public final class PassiveKeyLogicTest {
         defaultOfficialConnectRespectsUnlockThreshold();
         defaultOfficialConnectUnlocksIfFreshSampleAlreadyNear();
         rotatedAutoNearApproachUnlocksOnOfficialConnect();
+        shortDisconnectAfterLockRearmsOnReconnect();
+        pocketReturnAfterLockUnlocksWhileFarBoundaryStillBlocked();
         System.out.println("PassiveKeyLogicTest passed");
     }
 
@@ -828,6 +830,54 @@ public final class PassiveKeyLogicTest {
                 == PassiveKeyLogic.Action.NONE
                 && "FRESH_FAR_SIGNAL".equals(farLogic.getLastOfficialDecision()),
                 "已有新鲜远场样本时仍必须优先拦截，不能误解锁");
+    }
+
+    /** 锁车后若官方断开但未满12s即重连（用户折返），新连接应能重新武装解锁，不被上一轮RETURN_CONFIRMATION死锁。 */
+    private static void shortDisconnectAfterLockRearmsOnReconnect() {
+        PassiveKeyLogic logic = legacyLogic();
+        check(logic.onSample(-60f, 1_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "先完成第一次近车解锁");
+        logic.onControlSent(PassiveKeyLogic.Action.UNLOCK, 1_005L);
+        long lockAt = feedUntilLock(logic, 10_000L);
+        logic.onControlSent(PassiveKeyLogic.Action.LOCK, lockAt);
+        logic.onOfficialDisconnected(lockAt + 1_000L);
+        // 仅断开 6 秒（未满 12s），此时冷却 8s 已过，用户折返并重新连上官方蓝牙
+        check(logic.onOfficialConnected(lockAt + 8_500L, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "真实断连且过冷却后重连，即使未满12s也应允许新会话解锁");
+
+        // 无断连边沿的重复官方就绪通知仍不能绕过回程确认
+        PassiveKeyLogic sameConn = legacyLogic();
+        check(sameConn.onSample(-60f, 1_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "先完成第一次解锁");
+        sameConn.onControlSent(PassiveKeyLogic.Action.UNLOCK, 1_005L);
+        long lockAt2 = feedUntilLock(sameConn, 10_000L);
+        sameConn.onControlSent(PassiveKeyLogic.Action.LOCK, lockAt2);
+        check(sameConn.onOfficialConnected(lockAt2 + 9_000L, false, true, true) == PassiveKeyLogic.Action.NONE
+                && "RETURN_CONFIRMATION".equals(sameConn.getLastOfficialDecision()),
+                "不断连的重复通知必须保持 RETURN_CONFIRMATION 拦截");
+    }
+
+    /** 锁车后手机放口袋走回车旁（未补偿略低于nearGuard，但遮挡补偿已达解锁阈值且明显远离lockDbm）应允许返回解锁；边界抖动仍拦截。 */
+    private static void pocketReturnAfterLockUnlocksWhileFarBoundaryStillBlocked() {
+        PassiveKeyLogic logic = new PassiveKeyLogic();
+        logic.setThresholds(-75.0f, -85.0f, 2000L); // nearGuard = -78
+        check(logic.onSample(-65f, -65f, 1_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "先完成近车解锁");
+        logic.onControlSent(PassiveKeyLogic.Action.UNLOCK, 1_005L);
+        long lockAt = feedUntilLock(logic, 10_000L);
+        logic.onControlSent(PassiveKeyLogic.Action.LOCK, lockAt);
+
+        // lockDbm=-85, +5dB = -80；-82+8=-74 在上锁边缘，仍必须拦截
+        check(logic.onSample(-74f, -82f, lockAt + 1_000L, true, false, true, true) == PassiveKeyLogic.Action.NONE,
+                "上锁边界(-82dBm)口袋抖动不得通过回程确认");
+        check(logic.onSample(-74f, -82f, lockAt + 2_000L, true, false, true, true) == PassiveKeyLogic.Action.NONE,
+                "持续停在上锁边界不得解锁");
+
+        // 真正走近到未补偿 -79（距离 lockDbm 有 6dB，口袋补偿后 -71 >= -75）持续满 1 秒应放行解锁
+        check(logic.onSample(-71f, -79f, lockAt + 5_000L, true, false, true, true) == PassiveKeyLogic.Action.NONE,
+                "口袋折返第一帧先开始1秒确认");
+        check(logic.onSample(-71f, -79f, lockAt + 6_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "口袋折返持续满1秒且明显脱离上锁区应成功解锁");
     }
 
     /** 既有算法回归固定使用旧基线，避免默认值调整掩盖状态机行为变化。 */

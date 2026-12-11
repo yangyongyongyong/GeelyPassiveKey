@@ -54,37 +54,52 @@ final class GeelyBridge {
         return logicalCtrlType;
     }
 
-    private static final Set<String> boundPackages = new LinkedHashSet<>();
+    private static final Map<String, ServiceConnection> miuiBindings = new LinkedHashMap<>();
+    private static final Map<String, ServiceConnection> dkBindings = new LinkedHashMap<>();
+    private static final Map<String, Long> lastForceRebindAtMs = new LinkedHashMap<>();
     private static long wakeSequence = 0L;
 
-    private static final ServiceConnection KEEP_ALIVE_CONNECTION = new ServiceConnection() {
-        @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {
-            DiagnosticLog.event("Bridge", "KEEPALIVE_CONNECTED",
-                    "pkg=" + name.getPackageName() + " component=" + name.getClassName());
-            Log.i(TAG, "官方钥匙服务保活绑定成功: " + name);
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            DiagnosticLog.event("Bridge", "KEEPALIVE_DISCONNECTED",
-                    "pkg=" + name.getPackageName() + " component=" + name.getClassName());
-            Log.w(TAG, "官方钥匙服务保活绑定断开: " + name);
-            synchronized (GeelyBridge.class) {
-                boundPackages.remove(name.getPackageName());
+    private static ServiceConnection createConnection(final String expectedPkg, final boolean miuiEntry) {
+        return new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                DiagnosticLog.event("Bridge", "KEEPALIVE_CONNECTED",
+                        "pkg=" + name.getPackageName() + " component=" + name.getClassName());
+                Log.i(TAG, "官方钥匙服务保活绑定成功: " + name);
             }
-        }
 
-        @Override
-        public void onBindingDied(ComponentName name) {
-            DiagnosticLog.event("Bridge", "KEEPALIVE_DIED",
-                    "pkg=" + name.getPackageName() + " component=" + name.getClassName());
-            Log.w(TAG, "官方钥匙服务保活绑定失效: " + name);
-            synchronized (GeelyBridge.class) {
-                boundPackages.remove(name.getPackageName());
+            @Override
+            public void onNullBinding(ComponentName name) {
+                // MiuiService.onBind() 逆向已知返回 null；记录激活成功且保留连接以维持进程重要性。
+                DiagnosticLog.detail("Bridge", "KEEPALIVE_NULL_BINDING",
+                        "pkg=" + (name != null ? name.getPackageName() : expectedPkg));
             }
-        }
-    };
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                String pkg = name != null ? name.getPackageName() : expectedPkg;
+                DiagnosticLog.event("Bridge", "KEEPALIVE_DISCONNECTED",
+                        "pkg=" + pkg + " component=" + (name != null ? name.getClassName() : ""));
+                Log.w(TAG, "官方钥匙服务保活绑定断开: " + name);
+                synchronized (GeelyBridge.class) {
+                    if (miuiEntry) miuiBindings.remove(pkg);
+                    else dkBindings.remove(pkg);
+                }
+            }
+
+            @Override
+            public void onBindingDied(ComponentName name) {
+                String pkg = name != null ? name.getPackageName() : expectedPkg;
+                DiagnosticLog.event("Bridge", "KEEPALIVE_DIED",
+                        "pkg=" + pkg + " component=" + (name != null ? name.getClassName() : ""));
+                Log.w(TAG, "官方钥匙服务保活绑定失效: " + name);
+                synchronized (GeelyBridge.class) {
+                    if (miuiEntry) miuiBindings.remove(pkg);
+                    else dkBindings.remove(pkg);
+                }
+            }
+        };
+    }
 
     private GeelyBridge() {
     }
@@ -125,35 +140,63 @@ final class GeelyBridge {
     }
 
     private static synchronized void bindKeepAlivePackage(Context context, String pkg) {
+        bindKeepAlivePackage(context, pkg, false);
+    }
+
+    private static synchronized void bindKeepAlivePackage(Context context, String pkg, boolean forceRebind) {
         if (context == null || !OfficialTarget.isInstalled(context, pkg)) return;
-        if (boundPackages.contains(pkg)) return;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (forceRebind) {
+            ServiceConnection oldMiui = miuiBindings.remove(pkg);
+            if (oldMiui != null) {
+                try { app.unbindService(oldMiui); } catch (Throwable ignored) { }
+            }
+            ServiceConnection oldDk = dkBindings.remove(pkg);
+            if (oldDk != null) {
+                try { app.unbindService(oldDk); } catch (Throwable ignored) { }
+            }
+        }
+        if (miuiBindings.containsKey(pkg)) return;
 
         String action = OfficialBrandPolicy.miuiActionForPackage(pkg);
-        boolean miuiAccepted = false;
         try {
             Intent miui = new Intent(action);
             miui.setComponent(new ComponentName(pkg, GEELY_MIUI_SERVICE));
-            miuiAccepted = context.bindService(miui, KEEP_ALIVE_CONNECTION,
+            ServiceConnection conn = createConnection(pkg, true);
+            boolean miuiAccepted = app.bindService(miui, conn,
                     Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
-            if (miuiAccepted) boundPackages.add(pkg);
+            if (miuiAccepted) {
+                miuiBindings.put(pkg, conn);
+            } else {
+                try { app.unbindService(conn); } catch (Throwable ignored) { }
+            }
             DiagnosticLog.detail("Bridge", "KEEPALIVE_BIND_REQUEST",
-                    "pkg=" + pkg + " component=MiuiService accepted=" + miuiAccepted);
+                    "pkg=" + pkg + " component=MiuiService accepted=" + miuiAccepted
+                            + " forced=" + forceRebind);
         } catch (Throwable t) {
             DiagnosticLog.bridgeError("Bridge", "KEEPALIVE_BIND_ERROR", t);
             Log.w(TAG, "绑定 MiuiService(" + pkg + ") 失败: " + t.getMessage());
         }
 
-        try {
-            String dkClass = OfficialBrandPolicy.dkServiceClassForPackage(pkg);
-            Intent dk = OfficialBrandPolicy.DK_LEGACY_SERVICE_CLASS.equals(dkClass)
-                    ? new Intent() : new Intent(ACTION_DK_START);
-            dk.setComponent(new ComponentName(pkg, dkClass));
-            boolean accepted = context.bindService(dk, KEEP_ALIVE_CONNECTION,
-                    Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
-            DiagnosticLog.detail("Bridge", "KEEPALIVE_BIND_REQUEST",
-                    "pkg=" + pkg + " component=" + dkClass + " accepted=" + accepted);
-        } catch (Throwable ignored) {
-            DiagnosticLog.detail("Bridge", "OPTIONAL_KEEPALIVE_BIND_ERROR", DiagnosticText.errorSummary(ignored));
+        if (!dkBindings.containsKey(pkg)) {
+            try {
+                String dkClass = OfficialBrandPolicy.dkServiceClassForPackage(pkg);
+                Intent dk = OfficialBrandPolicy.DK_LEGACY_SERVICE_CLASS.equals(dkClass)
+                        ? new Intent() : new Intent(ACTION_DK_START);
+                dk.setComponent(new ComponentName(pkg, dkClass));
+                ServiceConnection dkConn = createConnection(pkg, false);
+                boolean accepted = app.bindService(dk, dkConn,
+                        Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+                if (accepted) {
+                    dkBindings.put(pkg, dkConn);
+                } else {
+                    try { app.unbindService(dkConn); } catch (Throwable ignored) { }
+                }
+                DiagnosticLog.detail("Bridge", "KEEPALIVE_BIND_REQUEST",
+                        "pkg=" + pkg + " component=" + dkClass + " accepted=" + accepted);
+            } catch (Throwable ignored) {
+                DiagnosticLog.detail("Bridge", "OPTIONAL_KEEPALIVE_BIND_ERROR", DiagnosticText.errorSummary(ignored));
+            }
         }
     }
 
@@ -221,21 +264,45 @@ final class GeelyBridge {
 
     private static void sendMiuiService(Context context, String pkg, String action,
                                         String carId, ScanResult scanResult, long wakeId) {
+        Intent intent = new Intent(action);
+        intent.setComponent(new ComponentName(pkg, GEELY_MIUI_SERVICE));
+        intent.putExtra("setCarId", carId);
+        intent.putExtra("ScanResult", scanResult);
         try {
-            Intent intent = new Intent(action);
-            intent.setComponent(new ComponentName(pkg, GEELY_MIUI_SERVICE));
-            intent.putExtra("setCarId", carId);
-            intent.putExtra("ScanResult", scanResult);
             ComponentName result = context.startService(intent);
+            boolean accepted = result != null;
             DiagnosticLog.detail("Bridge", "WAKE_SERVICE_RETURN", "wake_id=" + wakeId
                     + " pkg=" + pkg + " component=MiuiService action=" + action
-                    + " accepted=" + (result != null));
+                    + " accepted=" + accepted);
+            if (!accepted && maybeForceRebind(context, pkg)) {
+                ComponentName retryResult = context.startService(intent);
+                DiagnosticLog.event("Bridge", "WAKE_REBIND_RETRY", "wake_id=" + wakeId
+                        + " pkg=" + pkg + " accepted=" + (retryResult != null));
+            }
         } catch (Throwable t) {
             DiagnosticLog.detail("Bridge", "WAKE_SERVICE_ERROR", "wake_id=" + wakeId
                     + " pkg=" + pkg + " component=MiuiService action=" + action
                     + " " + DiagnosticText.errorSummary(t));
             Log.w(TAG, "启动 MiuiService(" + pkg + "/" + action + ") 失败: " + t.getMessage());
+            if (maybeForceRebind(context, pkg)) {
+                try {
+                    ComponentName retryResult = context.startService(intent);
+                    DiagnosticLog.event("Bridge", "WAKE_REBIND_RETRY", "wake_id=" + wakeId
+                            + " pkg=" + pkg + " accepted=" + (retryResult != null) + " after_error=true");
+                } catch (Throwable ignored) {
+                }
+            }
         }
+    }
+
+    /** 官方进程被系统冻结/杀死后 startService 可能返回 null 或抛后台启动异常；重建 BIND_AUTO_CREATE 拉活后再试。 */
+    private static synchronized boolean maybeForceRebind(Context context, String pkg) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        Long last = lastForceRebindAtMs.get(pkg);
+        if (last != null && now - last < 3_000L) return false;
+        lastForceRebindAtMs.put(pkg, now);
+        bindKeepAlivePackage(context, pkg, true);
+        return true;
     }
 
     static void sendControlFallback(Context context, int controlType) {

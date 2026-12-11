@@ -12,6 +12,7 @@ final class BackgroundHealthPolicy {
     static final long FREEZE_GAP_MS = 120_000L;
     static final long MIN_SCAN_UPTIME_MS = 30_000L;
     static final long PROCESS_FREEZE_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
+    static final long HEALTHY_RECOVERY_CLEAR_UPTIME_MS = 30L * 60L * 1000L;
     static final int ANDROID_REASON_FREEZER = 14;
 
     enum Kind {
@@ -85,10 +86,12 @@ final class BackgroundHealthPolicy {
                             + "，期间定时检查和蓝牙扫描同时停滞。请允许后台高耗电并锁定最近任务。");
         }
 
+        // 本次进程已连续稳定扫描满 30 分钟后，历史退出记录不再长期霸占首页告警卡；
+        // 同时不随 officialConnected 闪烁，避免每次断连重复生成假告警日志。
         boolean recentExit = value.previousExitAtWallMs > 0L
                 && value.nowWallMs >= value.previousExitAtWallMs
                 && value.nowWallMs - value.previousExitAtWallMs <= PROCESS_FREEZE_MAX_AGE_MS
-                && !value.officialConnected;
+                && value.scanUptimeMs < HEALTHY_RECOVERY_CLEAR_UPTIME_MS;
         // ColorOS 的 o-kill / 电池强停比通用 FREEZER 更具体，优先展示厂商原因与设置步骤。
         OppoBackgroundPolicy.ExitKind oppoKind = OppoBackgroundPolicy.isOppoFamily(
                 value.manufacturer, value.brand)

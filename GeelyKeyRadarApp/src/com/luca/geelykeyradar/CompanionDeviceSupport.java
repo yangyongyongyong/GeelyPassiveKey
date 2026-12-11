@@ -219,12 +219,40 @@ final class CompanionDeviceSupport {
                     Toast.makeText(activity, "系统没有伴生设备服务", Toast.LENGTH_LONG).show();
                     return;
                 }
-                AssociationRequest request = new AssociationRequest.Builder()
-                        .setSingleDevice(true)
-                        .addDeviceFilter(new BluetoothLeDeviceFilter.Builder()
-                                .setScanFilter(new ScanFilter.Builder().build())
-                                .build())
-                        .build();
+                AssociationRequest.Builder reqBuilder = new AssociationRequest.Builder();
+                VehicleGarage garage = new VehicleIdentityStore(activity).loadGarage();
+                VehicleScanPolicy.Plan plan = garage != null
+                        ? garage.buildScanPlan()
+                        : VehicleScanPolicy.build(new VehicleIdentityStore(activity).load());
+                int addedFilters = 0;
+                for (VehicleScanPolicy.Rule rule : plan.rules) {
+                    ScanFilter.Builder sf = new ScanFilter.Builder();
+                    if (rule.kind == VehicleScanPolicy.Kind.ADDRESS) {
+                        sf.setDeviceAddress(rule.value);
+                    } else if (rule.kind == VehicleScanPolicy.Kind.NAME) {
+                        sf.setDeviceName(rule.value);
+                    } else if (rule.kind == VehicleScanPolicy.Kind.SERVICE) {
+                        sf.setServiceUuid(android.os.ParcelUuid.fromString(rule.value));
+                    } else {
+                        sf.setManufacturerData(rule.manufacturerId, rule.data, rule.mask);
+                    }
+                    reqBuilder.addDeviceFilter(new BluetoothLeDeviceFilter.Builder()
+                            .setScanFilter(sf.build())
+                            .build());
+                    addedFilters++;
+                }
+                if (addedFilters == 0) {
+                    reqBuilder.addDeviceFilter(new BluetoothLeDeviceFilter.Builder()
+                            .setScanFilter(new ScanFilter.Builder()
+                                    .setServiceUuid(android.os.ParcelUuid.fromString(VehicleBeacon.SERVICE_UUID))
+                                    .build())
+                            .build());
+                }
+                // 仅当过滤为唯一已学地址时启用单设备自动直选，避免把邻车或耳机手环误当成唯一目标秒选。
+                if (plan.rules.size() == 1 && plan.rules.get(0).kind == VehicleScanPolicy.Kind.ADDRESS) {
+                    reqBuilder.setSingleDevice(true);
+                }
+                AssociationRequest request = reqBuilder.build();
                 if (Build.VERSION.SDK_INT >= 33) {
                     Api33.associate(activity, manager, request);
                     return;
@@ -299,11 +327,13 @@ final class CompanionDeviceSupport {
         }
 
         private static void setComponent(Context context, String component, boolean enabled) {
-            context.getPackageManager().setComponentEnabledSetting(
-                    new ComponentName(context, component),
-                    enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                    PackageManager.DONT_KILL_APP);
+            PackageManager pm = context.getPackageManager();
+            ComponentName cn = new ComponentName(context, component);
+            int targetState = enabled
+                    ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            if (pm.getComponentEnabledSetting(cn) == targetState) return;
+            pm.setComponentEnabledSetting(cn, targetState, PackageManager.DONT_KILL_APP);
         }
 
         private static boolean hasFeature(Context context) {
