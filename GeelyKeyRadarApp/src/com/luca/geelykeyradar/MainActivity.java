@@ -127,6 +127,7 @@ public class MainActivity extends Activity {
     private TextView overviewVehicleMetaView;
     private TextView heroOfficialClientBadgeView;
     private TextView manualChannelHintView;
+    private TextView latestUnlockTelemetryView;
     private TextView recentControlsView;
     private ControlHistoryStore controlHistoryStore;
     private TextView brandModeAutoBtn;
@@ -139,6 +140,8 @@ public class MainActivity extends Activity {
     private Button garageMultiAutoButton;
     private TextView officialClientsDetailView;
     private String lastGarageRenderSignature = "";
+    private TextView scan3mTitleView;
+    private TextView scan3mSummaryView;
     private TextView overviewHealthTitleView;
     private TextView overviewHealthDetailView;
     private LinearLayout overviewHealthCard;
@@ -652,12 +655,20 @@ public class MainActivity extends Activity {
 
         addSection(overviewPage, "最新解闭锁");
         LinearLayout recentControlsCard = card();
-        recentControlsCard.addView(text("最近 3 次上锁 / 解锁时间", 16, COLOR_TEXT, Typeface.BOLD));
+        recentControlsCard.addView(text("本次首包与解锁记录", 16, COLOR_TEXT, Typeface.BOLD));
+        latestUnlockTelemetryView = text("本次首包发现：暂无记录\n本次解锁：暂无记录", 14, COLOR_TEXT, Typeface.BOLD);
+        latestUnlockTelemetryView.setLineSpacing(dp(4), 1.2f);
+        LinearLayout.LayoutParams telemetryLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        telemetryLp.topMargin = dp(10);
+        recentControlsCard.addView(latestUnlockTelemetryView, telemetryLp);
+        addDivider(recentControlsCard);
+        recentControlsCard.addView(text("最近 3 次上锁 / 解锁时间", 14, COLOR_MUTED, Typeface.BOLD));
         recentControlsView = text("暂无解闭锁记录", 14, COLOR_TEXT, Typeface.NORMAL);
         recentControlsView.setLineSpacing(dp(4), 1.18f);
         LinearLayout.LayoutParams recentControlsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        recentControlsLp.topMargin = dp(10);
+        recentControlsLp.topMargin = dp(8);
         recentControlsCard.addView(recentControlsView, recentControlsLp);
         recentControlsCard.addView(text("只记录已交给官方端的指令，不代表车辆执行回执；清空诊断日志不会清空此列表。",
                 11, COLOR_MUTED, Typeface.NORMAL), supportLp());
@@ -746,6 +757,17 @@ public class MainActivity extends Activity {
         overviewPage.addView(vehicleCard, cardLp());
 
         addSection(overviewPage, "系统状态");
+        LinearLayout scan3mCard = card();
+        scan3mTitleView = text("最近 3 分钟扫描状态", 16, COLOR_TEXT, Typeface.BOLD);
+        scan3mCard.addView(scan3mTitleView);
+        scan3mSummaryView = text("等待服务绑定，统计最近 3 分钟蓝牙扫描频率…", 13, COLOR_MUTED, Typeface.NORMAL);
+        scan3mSummaryView.setLineSpacing(dp(3), 1.15f);
+        LinearLayout.LayoutParams scan3mLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        scan3mLp.topMargin = dp(8);
+        scan3mCard.addView(scan3mSummaryView, scan3mLp);
+        overviewPage.addView(scan3mCard, cardLp());
+
         overviewHealthCard = clickableCard();
         LinearLayout healthHeader = new LinearLayout(this);
         healthHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -1351,7 +1373,7 @@ public class MainActivity extends Activity {
         refreshUpdateUi(update);
         refreshWidgetUi(status);
         refreshOverview(status, audit, update);
-        refreshRecentControlHistory();
+        refreshRecentControlHistory(status);
 
         if (status == null) {
             statusView.setText("服务：未绑定\n"
@@ -1712,6 +1734,20 @@ public class MainActivity extends Activity {
         }
 
         refreshBackgroundHealth(status);
+        if (scan3mTitleView != null && scan3mSummaryView != null) {
+            if (status == null) {
+                scan3mTitleView.setText("最近 3 分钟扫描状态");
+                scan3mTitleView.setTextColor(COLOR_TEXT);
+                scan3mSummaryView.setText("等待服务绑定，统计最近 3 分钟蓝牙扫描频率…");
+            } else {
+                String title = status.scan3mTitle == null || status.scan3mTitle.isEmpty()
+                        ? "最近 3 分钟扫描状态" : status.scan3mTitle;
+                scan3mTitleView.setText(title);
+                scan3mTitleView.setTextColor(status.scan3mWarning ? COLOR_AMBER : COLOR_TEXT);
+                scan3mSummaryView.setText(status.scan3mSummary == null || status.scan3mSummary.isEmpty()
+                        ? "正在采集最近 3 分钟扫描频率…" : status.scan3mSummary);
+            }
+        }
         refreshBrandAndGarageUi(status);
         if (status != null && status.identityLearned) {
             overviewVehicleTitleView.setText(status.vehicleName == null || status.vehicleName.isEmpty()
@@ -1805,8 +1841,18 @@ public class MainActivity extends Activity {
         overviewServiceAnomalyCard.setVisibility(View.VISIBLE);
     }
 
-    /** 首页直接读取持久化历史，服务暂未绑定时也能显示上一次运行留下的最近三条记录。 */
-    private void refreshRecentControlHistory() {
+    /** 首页直接读取持久化历史，服务暂未绑定时也能显示上一次运行留下的首包与最近三条记录。 */
+    private void refreshRecentControlHistory(PassiveKeyService.Status status) {
+        if (latestUnlockTelemetryView != null) {
+            long liveFirstWallMs = status != null ? status.firstPacketWallMs : 0L;
+            int liveFirstRssi = status != null ? status.firstPacketRssi : -127;
+            String telemetryText = controlHistoryStore == null
+                    ? "本次首包发现：暂无记录\n本次解锁：暂无记录"
+                    : controlHistoryStore.latestUnlockTelemetryText(liveFirstWallMs, liveFirstRssi);
+            if (!telemetryText.contentEquals(latestUnlockTelemetryView.getText())) {
+                latestUnlockTelemetryView.setText(telemetryText);
+            }
+        }
         if (recentControlsView == null) return;
         String text = controlHistoryStore == null
                 ? "暂无解闭锁记录" : controlHistoryStore.displayText();

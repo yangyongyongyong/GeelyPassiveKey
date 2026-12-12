@@ -29,6 +29,7 @@ final class VehicleTargetSelector<T extends VehicleBeacon> {
         T latest;
         T namedEvidence;
         long firstSeenAtMs;
+        final int firstSeenRssi;
         int sightings;
         long firstNamedAtMs;
         int namedSightings;
@@ -43,6 +44,7 @@ final class VehicleTargetSelector<T extends VehicleBeacon> {
         /** 一个MAC仅有一个槽位，重复时间戳不累积观察或名称确认。 */
         Entry(T ad) {
             firstSeenAtMs = ad.seenAtMs;
+            firstSeenRssi = ad.rssi;
             update(ad);
         }
 
@@ -301,6 +303,12 @@ final class VehicleTargetSelector<T extends VehicleBeacon> {
     long firstSeenAtMs(String address) {
         Entry<T> entry = entries.get(address);
         return entry == null ? 0L : entry.firstSeenAtMs;
+    }
+
+    /** 返回候选真实首包的信号强度（dBm），无记录返回 -127。 */
+    int firstSeenRssi(String address) {
+        Entry<T> entry = entries.get(address);
+        return entry == null ? -127 : entry.firstSeenRssi;
     }
 
     /** 只读输出命名观察数、跨度及重置原因，不泄露名称或改动候选状态。 */

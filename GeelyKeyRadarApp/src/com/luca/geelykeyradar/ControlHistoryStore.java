@@ -10,6 +10,7 @@ import java.util.TimeZone;
 final class ControlHistoryStore {
     private static final String PREFS = "control_history";
     private static final String KEY_RECENT = "recent_controls_v1";
+    private static final String KEY_LATEST_UNLOCK_TELEMETRY = "latest_unlock_telemetry_v1";
 
     private final SharedPreferences prefs;
 
@@ -34,6 +35,24 @@ final class ControlHistoryStore {
         prefs.edit().putString(KEY_RECENT, history.encode()).apply();
     }
 
+    /** 持久化本次解锁与对应首包发现的信号强度和时间点，供首页独立展示。 */
+    synchronized void recordUnlockTelemetry(long firstPacketWallMs, int firstPacketRssi,
+                                            long unlockWallMs, int unlockRssi, boolean manual) {
+        if (unlockWallMs <= 0L) return;
+        RecentControlHistory.UnlockTelemetry telemetry = new RecentControlHistory.UnlockTelemetry(
+                Math.max(0L, firstPacketWallMs),
+                firstPacketRssi,
+                unlockWallMs,
+                unlockRssi,
+                manual ? RecentControlHistory.Trigger.MANUAL : RecentControlHistory.Trigger.AUTO);
+        prefs.edit().putString(KEY_LATEST_UNLOCK_TELEMETRY, telemetry.encode()).apply();
+    }
+
+    synchronized RecentControlHistory.UnlockTelemetry latestUnlockTelemetry() {
+        return RecentControlHistory.UnlockTelemetry.decode(
+                prefs.getString(KEY_LATEST_UNLOCK_TELEMETRY, ""));
+    }
+
     /** 读取最多三条记录；偏好损坏时安全回退为空列表。 */
     synchronized List<RecentControlHistory.Entry> snapshot() {
         return load().snapshot();
@@ -42,6 +61,15 @@ final class ControlHistoryStore {
     /** 首页每次都读取同一份持久化记录，服务重启后仍可看到最近三次动作。 */
     String displayText() {
         return RecentControlHistory.formatForDisplay(snapshot(), System.currentTimeMillis(),
+                TimeZone.getDefault());
+    }
+
+    String latestUnlockTelemetryText(long liveFirstPacketWallMs, int liveFirstPacketRssi) {
+        return RecentControlHistory.formatUnlockTelemetryDisplay(
+                latestUnlockTelemetry(),
+                liveFirstPacketWallMs,
+                liveFirstPacketRssi,
+                System.currentTimeMillis(),
                 TimeZone.getDefault());
     }
 

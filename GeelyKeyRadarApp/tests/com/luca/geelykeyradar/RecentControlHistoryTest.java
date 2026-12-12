@@ -4,12 +4,14 @@ import java.util.Calendar;
 import java.util.List;
 import java.util.TimeZone;
 
-/** 首页最近三次解闭锁的时间顺序、持久化往返和显示格式回归。 */
+/** 首页最近三次解闭锁与本次首包/解锁时间信号强度展示的纯 Java 回归。 */
 public final class RecentControlHistoryTest {
     public static void main(String[] args) {
         keepsOnlyNewestThreeInDisplayOrder();
         persistsStrictlyAndIgnoresCorruptRows();
         formatsExactTimesAndTriggerLabels();
+        unlockTelemetryRoundTripAndDisplay();
+        liveFirstPacketAppearsBeforeUnlock();
         System.out.println("RecentControlHistoryTest passed");
     }
 
@@ -70,6 +72,44 @@ public final class RecentControlHistoryTest {
         check(text.contains("解锁 · 12-03 19:42:15 · 自动"), "当年记录应显示月日时分秒和自动标签");
         check(text.contains("上锁 · 2025-12-31 23:59:58 · 手动"), "跨年记录必须带年份和手动标签");
         check(text.indexOf("解锁") < text.indexOf("上锁"), "界面必须最新在前");
+    }
+
+    private static void unlockTelemetryRoundTripAndDisplay() {
+        long firstMs = timestamp(2026, Calendar.DECEMBER, 12, 11, 52, 24);
+        long unlockMs = timestamp(2026, Calendar.DECEMBER, 12, 11, 52, 28) + 200L;
+        RecentControlHistory.UnlockTelemetry original = new RecentControlHistory.UnlockTelemetry(
+                firstMs, -84, unlockMs, -63, RecentControlHistory.Trigger.AUTO);
+        RecentControlHistory.UnlockTelemetry restored =
+                RecentControlHistory.UnlockTelemetry.decode(original.encode());
+        check(restored != null, "解锁信号快照必须正常持久化往返");
+        check(restored.firstPacketWallMs == firstMs && restored.firstPacketRssi == -84,
+                "首包时间与信号必须保留");
+        check(restored.unlockWallMs == unlockMs && restored.unlockRssi == -63,
+                "解锁时间与信号必须保留");
+        String display = RecentControlHistory.formatUnlockTelemetryDisplay(
+                restored, 0L, -127,
+                timestamp(2026, Calendar.DECEMBER, 12, 12, 0, 0),
+                TimeZone.getTimeZone("Asia/Shanghai"));
+        check(display.contains("本次首包发现：12-12 11:52:24 · -84 dBm"),
+                "必须展示首包发现时间点和信号强度");
+        check(display.contains("本次解锁：12-12 11:52:28 · -63 dBm · 自动 · 耗时 4.2s"),
+                "必须展示本次解锁时间点、信号强度与总耗时");
+    }
+
+    private static void liveFirstPacketAppearsBeforeUnlock() {
+        long prevFirst = timestamp(2026, Calendar.DECEMBER, 12, 9, 0, 0);
+        long prevUnlock = timestamp(2026, Calendar.DECEMBER, 12, 9, 0, 4);
+        RecentControlHistory.UnlockTelemetry prev = new RecentControlHistory.UnlockTelemetry(
+                prevFirst, -82, prevUnlock, -65, RecentControlHistory.Trigger.AUTO);
+        long liveFirst = timestamp(2026, Calendar.DECEMBER, 12, 14, 40, 10);
+        String display = RecentControlHistory.formatUnlockTelemetryDisplay(
+                prev, liveFirst, -86,
+                timestamp(2026, Calendar.DECEMBER, 12, 14, 40, 11),
+                TimeZone.getTimeZone("Asia/Shanghai"));
+        check(display.contains("本次首包发现：12-12 14:40:10 · -86 dBm"),
+                "新一轮接近已见首包时应立即实时显示本次首包时间和信号");
+        check(display.contains("本次解锁：等待触发（上次 12-12 09:00:04 · -65 dBm）"),
+                "尚未解锁时应明确提示等待触发并保留上次解锁参考");
     }
 
     private static long timestamp(int year, int month, int day, int hour, int minute, int second) {

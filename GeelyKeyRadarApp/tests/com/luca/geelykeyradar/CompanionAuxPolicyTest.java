@@ -7,7 +7,8 @@ public final class CompanionAuxPolicyTest {
         associationRequiresAndroid12AndFeature();
         presenceIsWakeOnly();
         android16UsesAssociationId();
-        auxOnlyProcessesWhenPrimaryStoppedOrStalled();
+        auxAllowsPreConnectRaceAndGuardsConnectedStream();
+        auxRefreshTracksModePlanAndStaleTimeout();
         systemAuxAlwaysUsesAggressiveMatchMode();
         System.out.println("CompanionAuxPolicyTest passed");
     }
@@ -49,13 +50,43 @@ public final class CompanionAuxPolicyTest {
                 "出现事件只用于唤醒，不直接车控");
     }
 
-    private static void auxOnlyProcessesWhenPrimaryStoppedOrStalled() {
-        check(!CompanionAuxPolicy.shouldProcessAuxResults(true, 9_000L, 10_000L, 3_000L),
-                "主ScanCallback 3秒内活跃时，系统代扫不得抢占观察槽位");
-        check(CompanionAuxPolicy.shouldProcessAuxResults(true, 6_000L, 10_000L, 3_000L),
+    private static void auxAllowsPreConnectRaceAndGuardsConnectedStream() {
+        check(CompanionAuxPolicy.shouldProcessAuxResults(false, false, true, 9_500L, 10_000L, 3_000L),
+                "未连接接近阶段必须允许 LOW_LATENCY 的系统代扫第一时间介入，避免被降级到 LOW_POWER 的主扫描压制");
+        check(!CompanionAuxPolicy.shouldProcessAuxResults(true, false, true, 9_000L, 10_000L, 3_000L),
+                "已连接且主ScanCallback 3秒内活跃时，系统代扫不得抢占观察槽位");
+        check(!CompanionAuxPolicy.shouldProcessAuxResults(false, true, true, 9_000L, 10_000L, 3_000L),
+                "GATT已连接且主ScanCallback 3秒内活跃时，系统代扫不得抢占观察槽位");
+        check(CompanionAuxPolicy.shouldProcessAuxResults(true, false, true, 6_000L, 10_000L, 3_000L),
                 "主ScanCallback 超过3秒无回调时，系统代扫应接管处理");
-        check(CompanionAuxPolicy.shouldProcessAuxResults(false, 9_500L, 10_000L, 3_000L),
+        check(CompanionAuxPolicy.shouldProcessAuxResults(true, false, false, 9_500L, 10_000L, 3_000L),
                 "主ScanCallback 未运行时，系统代扫应接管处理");
+    }
+
+    private static void auxRefreshTracksModePlanAndStaleTimeout() {
+        long start = 100_000L;
+        check(!CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planA", 2, 2, false, false, start + 60_000L, start, 0L),
+                "计划与模式一致且未超25分钟时不得无故重启系统代扫");
+        check(CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planA", 1, 2, false, false, start + 60_000L, start, 0L),
+                "BALANCED 切回 LOW_LATENCY 时即使系统代扫仍在运行也必须同步刷新");
+        check(CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planB", 2, 2, false, false, start + 60_000L, start, 0L),
+                "过滤计划变化时必须同步刷新系统代扫");
+        check(CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planA", 2, 2, false, false,
+                        start + CompanionAuxPolicy.MAX_STALE_AUX_SCAN_MS, start, 0L),
+                "连续运行满 25 分钟无回调应刷新系统代扫，避开系统 30 分钟长扫描降级");
+        check(!CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planA", 2, 2, false, false,
+                        start + CompanionAuxPolicy.MAX_STALE_AUX_SCAN_MS, start,
+                        start + CompanionAuxPolicy.MAX_STALE_AUX_SCAN_MS - 10_000L),
+                "1 分钟内刚收到过系统代扫回调时不得无故打断");
+        check(CompanionAuxPolicy.shouldRefreshAuxScan(
+                        true, "planA", "planA", 2, 2, false, true,
+                        start + CompanionAuxPolicy.INTERACTIVE_AUX_REFRESH_AGE_MS, start, 0L),
+                "亮屏硬恢复且系统代扫已启动满10分钟无回调时应一并刷新");
     }
 
     private static void systemAuxAlwaysUsesAggressiveMatchMode() {
