@@ -14,6 +14,8 @@ public final class LiveActivityTest {
         lockConfirmationTrace();
         listenerDownPastGracePromptsUserToggle();
         systemCarConnectedWithoutOfficialNotificationPromptsUser();
+        wifiPauseIsWaitingNotRecovering();
+        briefScanStopKeepsWaitingText();
         System.out.println("LiveActivityTest passed");
     }
 
@@ -221,6 +223,49 @@ public final class LiveActivityTest {
                 && res.tone == LiveActivity.Tone.WARNING
                 && res.title.contains("未收到银河常驻通知"),
                 "蓝牙已连到车但缺官方通知时应明确提示开启银河通知权限与保活");
+    }
+
+    /** Wi-Fi 驻留省电期间必须显示等待类文案，不能显示“正在恢复蓝牙扫描”。 */
+    private static void wifiPauseIsWaitingNotRecovering() {
+        LiveActivity.Input paused = new LiveActivity.Input();
+        paused.scanning = false;
+        paused.wifiPaused = true;
+        LiveActivity.Result result = LiveActivity.resolve(paused);
+        check(result.stage == LiveActivity.Stage.WAITING_SIGNAL,
+                "Wi-Fi 暂停期间应为等待状态，实际=" + result.stage);
+        check(!result.title.contains("恢复"),
+                "Wi-Fi 暂停期间不能显示恢复文案，实际=" + result.title);
+        check(result.detail.contains("短探测"), "文案应说明保留短探测");
+
+        paused.wifiProbeActive = true;
+        LiveActivity.Result probing = LiveActivity.resolve(paused);
+        check(probing.stage == LiveActivity.Stage.WAITING_SIGNAL,
+                "短探测窗口内仍应是等待状态");
+        check(!probing.title.contains("恢复"),
+                "短探测窗口不能显示恢复文案，实际=" + probing.title);
+
+        paused.scanning = true;
+        paused.wifiProbeActive = false;
+        check(LiveActivity.resolve(paused).stage == LiveActivity.Stage.WAITING_SIGNAL,
+                "探测成功恢复扫描后仍是等待状态");
+    }
+
+    /** 扫描器重建的瞬时停扫不应立刻翻成“正在恢复”。 */
+    private static void briefScanStopKeepsWaitingText() {
+        LiveActivity.Input input = new LiveActivity.Input();
+        input.scanning = false;
+        input.scanStoppedMs = 500L;
+        check(LiveActivity.resolve(input).stage == LiveActivity.Stage.WAITING_SIGNAL,
+                "刚停扫 0.5 秒应继续显示等待，避免文案抖动");
+        input.scanStoppedMs = LiveActivity.SCAN_STOP_DEBOUNCE_MS - 1L;
+        check(LiveActivity.resolve(input).stage == LiveActivity.Stage.WAITING_SIGNAL,
+                "去抖窗口内应继续显示等待");
+        input.scanStoppedMs = LiveActivity.SCAN_STOP_DEBOUNCE_MS;
+        check(LiveActivity.resolve(input).stage == LiveActivity.Stage.RECOVERING_SCAN,
+                "超过去抖窗口才提示正在恢复扫描");
+        input.scanStoppedMs = -1L;
+        check(LiveActivity.resolve(input).stage == LiveActivity.Stage.RECOVERING_SCAN,
+                "未知停扫时长仍按恢复处理");
     }
 
     private static void check(boolean condition, String message) {

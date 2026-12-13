@@ -1474,10 +1474,11 @@ public class MainActivity extends Activity {
                                     + status.scanPowerMode + ")")
                                     : "关闭 (标准全速 " + status.scanPowerMode + ")") + "\n"
                             + "Wi-Fi 省电：" + (status.wifiPauseEnabled
-                                    ? (status.wifiPaused ? "已暂停扫描"
+                                    ? (status.wifiPaused ? "已暂停连续扫描"
                                     : "监听中") + " · " + (status.currentWifiSsid.isEmpty()
                                     ? "Wi-Fi 未读取" : status.currentWifiSsid)
                                     : "关闭") + "\n"
+                            + "蓝牙扫描：" + scanStateText(status) + "\n"
                             + "有线充电：" + (status.wiredCharging
                                     ? (status.blockWhenCharging ? "已插线 (禁控保护中)" : "已插线 (未禁控)")
                                     : "未插线") + "\n"
@@ -1670,6 +1671,13 @@ public class MainActivity extends Activity {
         input.driving = status.driving;
         input.identityComplete = status.identityLearned;
         input.scanning = status.scanning;
+        input.wifiPaused = status.wifiPaused;
+        input.wifiProbeActive = status.wifiProbeActive;
+        // 扫描停止的持续时长用于去抖：短探测窗口关闭、扫描器重建都会瞬时停扫，
+        // 只有停够 SCAN_STOP_DEBOUNCE_MS 才认为是真的异常并显示“正在恢复扫描”。
+        input.scanStoppedMs = (!status.scanning && status.lastScanInterruptedAtWallMs > 0L)
+                ? Math.max(0L, System.currentTimeMillis() - status.lastScanInterruptedAtWallMs)
+                : -1L;
         input.geelyConnected = status.geelyConnected;
         input.gattConnected = status.gattConnected;
         input.wakeActive = status.wakeActive;
@@ -1799,7 +1807,10 @@ public class MainActivity extends Activity {
             heroZoneView.setText(displayZone(status.zone));
             heroDetailView.setText("请在系统设置开启" + brandApp + "的通知权限与后台保活，或在维护页启用小组件备用");
         } else {
-            heroTitleView.setText(status.scanning ? "正在等待车辆" : "服务正在恢复扫描");
+            // 暂停期间两次短探测之间本就不扫描；扫描器重建也会瞬时停扫。
+            // 只有真正长时间停扫才显示“恢复”，避免首页标题反复跳。
+            heroTitleView.setText(status.scanning || status.wifiPaused
+                    ? "正在等待车辆" : "服务正在恢复扫描");
             renderHeroSignal(freshSignal, status.rssi);
             heroZoneView.setText(status.zone == null || status.zone.isEmpty()
                     ? "附近暂无车辆广播" : displayZone(status.zone));
@@ -3664,6 +3675,19 @@ public class MainActivity extends Activity {
     }
 
     /** 刷新 Wi-Fi 省电卡片与开关；服务未绑定时回退读取本地配置。 */
+    /** 用真实扫描开关状态描述当前是否在扫蓝牙，避免用户只能靠通知文案猜。 */
+    private String scanStateText(PassiveKeyService.Status status) {
+        if (status == null) return "服务未绑定，无法确认";
+        if (!status.serviceEnabled) return "已停止（服务总开关关闭）";
+        if (!status.bluetoothOn) return "无法扫描（系统蓝牙已关闭）";
+        if (status.scanning) {
+            return status.wifiProbeActive ? "正在扫描（Wi-Fi 驻留短探测窗口）" : "正在扫描";
+        }
+        if (status.wifiProbeActive) return "即将开始短探测";
+        if (status.wifiPaused) return "已暂停，等待下一次短探测";
+        return "未在扫描，正在自动恢复";
+    }
+
     private void refreshWifiPauseUi(PassiveKeyService.Status status) {
         if (wifiPauseSwitch == null || wifiPauseStatusView == null) return;
         VehicleIdentityStore store = new VehicleIdentityStore(this);
@@ -3694,10 +3718,12 @@ public class MainActivity extends Activity {
         if (!enabled) {
             detail.append(" · 功能已关闭，保持正常扫描");
         } else if (paused) {
-            detail.append(" · 已暂停蓝牙扫描，仅保留短探测");
+            detail.append(" · 已暂停连续扫描，仅保留每 15~30 秒一次的 2.5 秒短探测");
         } else {
             detail.append(" · 监听中；命中名单且车辆安静后暂停");
         }
+        // 直接回答“到底在不在扫描”：把真实的扫描开关状态写出来，不再让用户从通知文案推断。
+        detail.append("\n蓝牙扫描：").append(scanStateText(status));
         if (!hasWifiState) {
             detail.append("\n当前版本未声明 ACCESS_WIFI_STATE，系统不允许读取 Wi-Fi 状态；请更新到修复版。");
         } else if (!hasPermission) {

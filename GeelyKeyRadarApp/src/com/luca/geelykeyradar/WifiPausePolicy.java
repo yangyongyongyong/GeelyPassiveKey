@@ -27,6 +27,10 @@ final class WifiPausePolicy {
     static final long PROBE_INTERVAL_SCREEN_OFF_MS = 30_000L;
     /** 当前 Wi-Fi 名称最多每 10 秒重读一次；网络回调会立即触发刷新。 */
     static final long SSID_SAMPLE_INTERVAL_MS = 10_000L;
+    /** 系统临时隐藏名称（脱敏/定位抖动/权限异常）时，最多再保留暂停 2 分钟。 */
+    static final long SSID_TRANSIENT_HOLD_MS = 120_000L;
+    /** 明确读到“未连接 Wi-Fi”后仍保留暂停 20 秒，避免重连握手抖动就恢复全速扫描。 */
+    static final long SSID_DISCONNECTED_GRACE_MS = 20_000L;
     /** 暂停期间仍需及时结束探测窗口并响应 Wi-Fi 变化，2 秒 tick 足够省电。 */
     static final long PAUSED_TICK_INTERVAL_MS = 2_000L;
 
@@ -93,6 +97,32 @@ final class WifiPausePolicy {
         if (lastVehicleActivityAtMs <= 0L) return true;
         return nowMs >= lastVehicleActivityAtMs
                 && nowMs - lastVehicleActivityAtMs >= VEHICLE_QUIET_BEFORE_PAUSE_MS;
+    }
+
+    /**
+     * 读取失败是否属于“系统临时隐藏名称”。
+     *
+     * Android 在息屏、后台受限、定位抖动时会偶发返回 {@code <unknown ssid>}、缺定位或
+     * SecurityException；这类失败不代表用户离开了该 Wi-Fi，不能据此判定退出暂停。
+     * 只有“未连接 Wi-Fi”和“没有 Wi-Fi 服务”是明确的离开信号。
+     */
+    static boolean isTransientSsidFailure(WifiSsidStatus status) {
+        if (status == null) return true;
+        return status != WifiSsidStatus.NOT_CONNECTED
+                && status != WifiSsidStatus.NO_WIFI_SERVICE;
+    }
+
+    /**
+     * 连续读取失败后是否应放弃已建立的名单匹配。
+     *
+     * 单次失败只记录起点并继续暂停；超过宽限期才认为真的离开该网络并恢复全速扫描，
+     * 避免“暂停 → 恢复 → 再暂停”反复抖动。
+     */
+    static boolean shouldDropMatchOnFailure(WifiSsidStatus status, long missingSinceMs, long nowMs) {
+        if (missingSinceMs <= 0L || nowMs < missingSinceMs) return false;
+        long grace = isTransientSsidFailure(status)
+                ? SSID_TRANSIENT_HOLD_MS : SSID_DISCONNECTED_GRACE_MS;
+        return nowMs - missingSinceMs >= grace;
     }
 
     static long probeIntervalMs(boolean screenOn) {

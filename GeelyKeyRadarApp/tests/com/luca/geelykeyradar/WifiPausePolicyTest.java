@@ -12,6 +12,8 @@ public final class WifiPausePolicyTest {
         vehicleActivityBlocksPauseUntilQuiet();
         connectionsAndControlsBlockPause();
         probeCadenceMatchesScreenState();
+        transientSsidFailuresKeepPause();
+        chargingDoesNotAffectScanPause();
         System.out.println("WifiPausePolicyTest passed");
     }
 
@@ -114,6 +116,55 @@ public final class WifiPausePolicyTest {
                 "未暂停时不应走探测路径");
         check(PowerSavePolicy.NORMAL_TICK_INTERVAL_MS < WifiPausePolicy.PAUSED_TICK_INTERVAL_MS,
                 "暂停 tick 应慢于正常 tick 以省电");
+    }
+
+    /** 一次 SSID 读失败不能立即退出暂停；持续失败才恢复全速扫描。 */
+    private static void transientSsidFailuresKeepPause() {
+        long now = 11_000_000L;
+        check(WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.UNKNOWN_SSID),
+                "系统脱敏 SSID 属于临时失败");
+        check(WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.LOCATION_DISABLED),
+                "定位关闭属于临时失败");
+        check(WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.NO_LOCATION_PERMISSION),
+                "缺定位权限属于临时失败");
+        check(WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.SECURITY_EXCEPTION),
+                "读取被拒属于临时失败");
+        check(!WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.NOT_CONNECTED),
+                "明确未连接 Wi-Fi 不是临时失败");
+        check(!WifiPausePolicy.isTransientSsidFailure(WifiSsidStatus.NO_WIFI_SERVICE),
+                "无 Wi-Fi 服务不是临时失败");
+
+        check(!WifiPausePolicy.shouldDropMatchOnFailure(
+                        WifiSsidStatus.UNKNOWN_SSID, now, now),
+                "刚失败一次不能立刻丢弃名单匹配");
+        check(!WifiPausePolicy.shouldDropMatchOnFailure(
+                        WifiSsidStatus.UNKNOWN_SSID, now - 30_000L, now),
+                "临时失败 30 秒内应继续暂停，避免抖动");
+        check(WifiPausePolicy.shouldDropMatchOnFailure(
+                        WifiSsidStatus.UNKNOWN_SSID,
+                        now - WifiPausePolicy.SSID_TRANSIENT_HOLD_MS, now),
+                "临时失败超过宽限期应恢复扫描");
+        check(WifiPausePolicy.shouldDropMatchOnFailure(
+                        WifiSsidStatus.NOT_CONNECTED,
+                        now - WifiPausePolicy.SSID_DISCONNECTED_GRACE_MS, now),
+                "确认断开 Wi-Fi 后超过短宽限应恢复扫描");
+        check(!WifiPausePolicy.shouldDropMatchOnFailure(
+                        WifiSsidStatus.NOT_CONNECTED,
+                        now - 5_000L, now),
+                "重连握手的短抖动不应打断暂停");
+    }
+
+    /** 插线禁控只拦车控，不参与扫描暂停判定，两条策略互不干扰。 */
+    private static void chargingDoesNotAffectScanPause() {
+        long now = 13_000_000L;
+        List<String> ssids = Collections.singletonList("Home");
+        long matchedSince = now - 60_000L;
+        check(WifiPausePolicy.shouldPauseScan(true, true, ssids, "Home",
+                        false, false, false, false, 0L, matchedSince, now),
+                "插线禁控开启时仍应允许 Wi-Fi 驻留暂停扫描");
+        check(WifiPausePolicy.shouldPauseScan(true, true, ssids, "Home",
+                        false, false, false, false, now - 500_000L, matchedSince, now),
+                "长时间无车辆信号时仍应允许暂停");
     }
 
     private static void check(boolean condition, String message) {

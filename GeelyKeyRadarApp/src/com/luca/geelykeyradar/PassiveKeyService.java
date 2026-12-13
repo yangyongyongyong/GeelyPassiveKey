@@ -162,6 +162,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private long lastWifiProbeLogAtMs = 0L;
     private volatile boolean wifiSampleDirty = true;
     private long lastWifiSampleAtMs = 0L;
+    /** 连续读取 SSID 失败的起点；宽限期内保持暂停与原名称，避免一次读失败就退暂停。 */
+    private volatile long wifiSsidMissingSinceMs = 0L;
+    /** 最近一次 SSID 读取结果分类，写入日志与界面便于定位。 */
+    private volatile WifiSsidStatus lastWifiSsidStatus = WifiSsidStatus.OK;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiNetworkCallback;
     private volatile boolean unlockOnOfficialConnect = false;
@@ -344,8 +348,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public boolean powerSaveAwayIdle;
         public boolean wifiPauseEnabled;
         public boolean wifiPaused;
+        /** 暂停期间处于 2.5 秒短探测窗口内，此刻确实在扫 BLE。 */
+        public boolean wifiProbeActive;
         public String currentWifiSsid = "";
         public int wifiPauseSsidCount;
+        /** 最近一次 SSID 读取结果分类名，null 表示尚未读取。 */
+        public String wifiSsidStatus = "";
+        /** 连续读取 SSID 失败已持续毫秒数；未失败为 -1。 */
+        public long wifiSsidMissingMs = -1L;
         public boolean wifiSsidPermission;
         public String scanPowerMode = "LOW_LATENCY";
         public String scanMatchMode = "AGGRESSIVE";
@@ -647,6 +657,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.wifiPaused = wifiPaused;
         status.currentWifiSsid = currentWifiSsid;
         status.wifiPauseSsidCount = wifiPauseSsids == null ? 0 : wifiPauseSsids.size();
+        status.wifiPaused = wifiPaused;
+        status.wifiProbeActive = wifiPaused && now < wifiProbeUntilMs;
+        status.wifiSsidStatus = lastWifiSsidStatus == null ? "" : lastWifiSsidStatus.name();
+        status.wifiSsidMissingMs = wifiSsidMissingSinceMs <= 0L
+                ? -1L : Math.max(0L, now - wifiSsidMissingSinceMs);
         status.wifiSsidPermission = WifiSsidReader.hasSsidPermission(this);
         status.scanPowerMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
                 ? "BALANCED" : "LOW_LATENCY";
@@ -1307,6 +1322,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             }
             DiagnosticLog.detail("Power", "WIFI_RECHECK", "paused=" + paused
                     + " ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                    + " ssid_status=" + lastWifiSsidStatus
+                    + " missing_ms=" + age(now, wifiSsidMissingSinceMs)
                     + " scanning=" + isScanning);
         }
     };
@@ -1330,11 +1347,29 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (sampleDue) {
             wifiSampleDirty = false;
             lastWifiSampleAtMs = now;
-            currentWifiSsid = WifiSsidReader.readCurrent(this);
-            if (!WifiPausePolicy.matches(wifiPauseSsids, currentWifiSsid)) {
-                wifiMatchedSinceMs = 0L;
-            } else if (wifiMatchedSinceMs <= 0L) {
-                wifiMatchedSinceMs = now;
+            WifiSsidReader.Result result = WifiSsidReader.read(this);
+            lastWifiSsidStatus = result.status;
+            if (result.ok()) {
+                wifiSsidMissingSinceMs = 0L;
+                currentWifiSsid = result.ssid;
+                if (!WifiPausePolicy.matches(wifiPauseSsids, currentWifiSsid)) {
+                    // 明确连到了名单外的网络：立即恢复全速扫描。
+                    wifiMatchedSinceMs = 0L;
+                } else if (wifiMatchedSinceMs <= 0L) {
+                    wifiMatchedSinceMs = now;
+                }
+            } else {
+                // 读取失败不等于离开该 Wi-Fi：系统在息屏/后台/定位抖动时会偶发脱敏。
+                // 宽限期内保留 match 与原名称，超过宽限才真正退出暂停。
+                if (wifiSsidMissingSinceMs <= 0L || now < wifiSsidMissingSinceMs) {
+                    wifiSsidMissingSinceMs = now;
+                }
+                if (WifiPausePolicy.shouldDropMatchOnFailure(
+                        result.status, wifiSsidMissingSinceMs, now)) {
+                    wifiMatchedSinceMs = 0L;
+                    currentWifiSsid = "";
+                    wifiSsidMissingSinceMs = 0L;
+                }
             }
         }
         long lastVehicleActivityAtMs = Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs);
@@ -1353,10 +1388,13 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             }
             DiagnosticLog.event("Power", pause ? "WIFI_PAUSE_ENTER" : "WIFI_PAUSE_EXIT",
                     "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                            + " ssid_status=" + lastWifiSsidStatus
+                            + " missing_ms=" + age(now, wifiSsidMissingSinceMs)
                             + " list=" + (wifiPauseSsids == null ? 0 : wifiPauseSsids.size())
                             + " vehicle_age_ms=" + age(now, lastVehicleActivityAtMs)
                             + " official=" + geelyConnected + " gatt=" + gattConnected
-                            + " screen_on=" + screenOn);
+                            + " screen_on=" + screenOn
+                            + " scanning=" + isScanning);
             if (!pause && serviceEnabled && !isScanning) {
                 // Wi-Fi 断开或车辆出现时立即恢复扫描，不等下一次自动重启窗口。
                 handler.removeCallbacks(restartScanRunnable);
@@ -4997,7 +5035,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             text = identity == null ? "正在学习本车蓝牙身份" : "等待银河蓝牙连接 · " + lastZone;
             if (wifiPaused) {
                 // 不在锁屏可见的常驻通知里暴露家庭/公司 Wi-Fi 名称。
-                text = "Wi-Fi 驻留省电 · 已暂停蓝牙扫描";
+                // 整个暂停期间保持同一句，避免每 15~30 秒在“暂停/探测”之间反复跳文案。
+                text = "Wi-Fi 驻留省电 · 连续扫描已暂停 · 每 15~30 秒短探测";
+            } else if (isChargingBlocked()) {
+                // 插线禁控只禁止解闭锁，从不影响 BLE 扫描；写明“仍在扫描”避免两条策略被当成冲突。
+                text = "插线禁控解闭锁 · 蓝牙仍在扫描";
             }
         } else {
             text = "银河已连接 · " + lastZone;
