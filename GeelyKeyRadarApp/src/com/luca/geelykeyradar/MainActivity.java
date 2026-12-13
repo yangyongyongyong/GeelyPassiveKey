@@ -113,6 +113,8 @@ public class MainActivity extends Activity {
     private boolean bound = false;
     private boolean binding = false;
     private boolean settingSwitches = false;
+    /** 授权成功后的自动重试标记：用户申请定位权限后不必再点一次“记录当前 Wi-Fi”。 */
+    private boolean pendingWifiSsidRead = false;
 
     private TextView statusView;
     private TextView topStatusChip;
@@ -3305,6 +3307,8 @@ public class MainActivity extends Activity {
             refreshUi();
         } else if (requestCode == REQUEST_WIFI_SSID_PERMISSION) {
             boolean granted = WifiSsidReader.hasSsidPermission(this);
+            boolean retry = granted && pendingWifiSsidRead;
+            pendingWifiSsidRead = false;
             Toast.makeText(this, granted
                     ? "定位权限已授予，可以读取 Wi-Fi 名称（仍需开启系统定位）"
                     : "未授予定位权限，Wi-Fi 驻留省电不会生效", Toast.LENGTH_LONG).show();
@@ -3312,6 +3316,10 @@ public class MainActivity extends Activity {
                 service.setWifiPauseEnabled(new VehicleIdentityStore(this).isWifiPauseEnabled());
             }
             refreshUi();
+            if (retry) {
+                // 授权弹窗关闭后再读，避免部分 ROM 在回调瞬间尚未更新权限状态。
+                handler.postDelayed(this::addCurrentWifiToPauseList, 350L);
+            }
         } else if (requestCode == REQUEST_RANGING_PERMISSION) {
             if (hasRangingPermission()) {
                 toggleRanging();
@@ -3459,18 +3467,50 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Wi-Fi 名称属于定位敏感信息：先确认权限与系统定位已开启，再读取。 */
+    /**
+     * Wi-Fi 名称属于定位敏感信息：先确认权限与系统定位已开启，再读取。
+     *
+     * 缺少 ACCESS_WIFI_STATE 是 Manifest 问题，只能提示安装修复版本；定位权限申请后
+     * 自动重试读取，避免用户必须自己再点一次按钮。
+     */
     private boolean ensureWifiSsidReady() {
+        if (!WifiSsidReader.hasWifiStatePermission(this)) {
+            Toast.makeText(this,
+                    "缺少 Wi-Fi 状态权限（ACCESS_WIFI_STATE），该版本无法读取名称；请更新到修复版本",
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
         if (!WifiSsidReader.hasSsidPermission(this)) {
-            Toast.makeText(this, "请先授予定位权限，才能读取当前 Wi-Fi 名称", Toast.LENGTH_LONG).show();
+            pendingWifiSsidRead = true;
+            Toast.makeText(this, "请授予定位权限，才能读取当前 Wi-Fi 名称", Toast.LENGTH_LONG).show();
             requestWifiSsidPermission();
             return false;
         }
         if (!WifiSsidReader.isLocationEnabled(this)) {
-            Toast.makeText(this, "请先开启系统定位，否则系统会隐藏 Wi-Fi 名称", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "系统定位已关闭，系统会隐藏 Wi-Fi 名称；请先打开定位再重试",
+                    Toast.LENGTH_LONG).show();
             return false;
         }
         return true;
+    }
+
+    /** 按读取结果给出可执行的原因，而不是一律提示“读不到”。 */
+    private void handleWifiSsidFailure(WifiSsidReader.Result result) {
+        if (result == null) {
+            Toast.makeText(this, WifiSsidStatus.ERROR.message(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, result.status.message(), Toast.LENGTH_LONG).show();
+        if (result.status.needsLocationPermission()) {
+            pendingWifiSsidRead = true;
+            requestWifiSsidPermission();
+        } else if (result.status.needsLocationEnabled()) {
+            try {
+                startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+            } catch (Throwable ignored) {
+                // 部分 ROM 没有该入口时至少保留上面的 Toast 说明。
+            }
+        }
     }
 
     private void requestWifiSsidPermission() {
@@ -3484,12 +3524,12 @@ public class MainActivity extends Activity {
     /** 把当前已连接的 Wi-Fi 加入名单（已存在则不重复添加）。 */
     private void addCurrentWifiToPauseList() {
         if (!ensureWifiSsidReady()) return;
-        String current = WifiSsidReader.readCurrent(this);
-        if (current.isEmpty()) {
-            Toast.makeText(this, "暂时读不到当前 Wi-Fi 名称；请确认已连接 Wi-Fi 且系统定位已开启",
-                    Toast.LENGTH_LONG).show();
+        WifiSsidReader.Result result = WifiSsidReader.read(this);
+        if (!result.ok()) {
+            handleWifiSsidFailure(result);
             return;
         }
+        String current = result.ssid;
         VehicleIdentityStore store = new VehicleIdentityStore(this);
         List<String> list = store.getWifiPauseSsids();
         if (list.contains(current)) {
@@ -3507,7 +3547,8 @@ public class MainActivity extends Activity {
     private void showWifiPauseListDialog() {
         VehicleIdentityStore store = new VehicleIdentityStore(this);
         List<String> configured = store.getWifiPauseSsids();
-        String current = WifiSsidReader.hasSsidPermission(this)
+        String current = WifiSsidReader.hasWifiStatePermission(this)
+                && WifiSsidReader.hasSsidPermission(this)
                 ? WifiSsidReader.readCurrent(this) : "";
 
         LinearLayout content = new LinearLayout(this);
@@ -3553,11 +3594,12 @@ public class MainActivity extends Activity {
         Button captureButton = tonalButton("记录当前已连接 Wi-Fi");
         captureButton.setOnClickListener(v -> {
             if (!ensureWifiSsidReady()) return;
-            String connected = WifiSsidReader.readCurrent(this);
-            if (connected.isEmpty()) {
-                Toast.makeText(this, "暂时读不到当前 Wi-Fi 名称", Toast.LENGTH_SHORT).show();
+            WifiSsidReader.Result result = WifiSsidReader.read(this);
+            if (!result.ok()) {
+                handleWifiSsidFailure(result);
                 return;
             }
+            String connected = result.ssid;
             if (boxes.containsKey(connected)) {
                 boxes.get(connected).setChecked(true);
                 Toast.makeText(this, "名单中已有：" + connected, Toast.LENGTH_SHORT).show();
@@ -3630,11 +3672,21 @@ public class MainActivity extends Activity {
         String current = status != null ? status.currentWifiSsid : "";
         boolean paused = status != null && status.wifiPaused;
         boolean hasPermission = WifiSsidReader.hasSsidPermission(this);
+        boolean hasWifiState = WifiSsidReader.hasWifiStatePermission(this);
 
         String currentDisplay = current;
         if (currentDisplay.isEmpty()) {
-            currentDisplay = !enabled ? "未启用（开启后读取）"
-                    : (hasPermission ? "未连接或系统未提供名称" : "未授权定位，读不到名称");
+            if (!hasWifiState) {
+                currentDisplay = "缺少 Wi-Fi 状态权限（需更新修复版）";
+            } else if (!enabled) {
+                currentDisplay = "未启用（开启后读取）";
+            } else if (!hasPermission) {
+                currentDisplay = "未授权定位，读不到名称";
+            } else if (!WifiSsidReader.isLocationEnabled(this)) {
+                currentDisplay = "系统定位关闭，读不到名称";
+            } else {
+                currentDisplay = "未连接 Wi-Fi 或系统未提供名称";
+            }
         }
         StringBuilder detail = new StringBuilder();
         detail.append("当前 Wi-Fi：").append(currentDisplay);
@@ -3646,12 +3698,16 @@ public class MainActivity extends Activity {
         } else {
             detail.append(" · 监听中；命中名单且车辆安静后暂停");
         }
-        if (!hasPermission) {
-            detail.append("\n需要定位权限；系统定位关闭时同样读不到 Wi-Fi 名称。");
+        if (!hasWifiState) {
+            detail.append("\n当前版本未声明 ACCESS_WIFI_STATE，系统不允许读取 Wi-Fi 状态；请更新到修复版。");
+        } else if (!hasPermission) {
+            detail.append("\n需要定位权限；点“记录当前 Wi-Fi”会先申请。系统定位关闭时同样读不到名称。");
+        } else if (!WifiSsidReader.isLocationEnabled(this)) {
+            detail.append("\n系统定位已关闭，请打开后再记录 Wi-Fi。");
         }
         wifiPauseStatusView.setText(detail.toString());
-        wifiPauseAddButton.setEnabled(hasPermission);
-        wifiPauseManageButton.setEnabled(hasPermission);
+        wifiPauseAddButton.setEnabled(hasWifiState);
+        wifiPauseManageButton.setEnabled(hasWifiState);
     }
 
     /** 重学先检查两类权限，缺失时给出实际入口，避免清空后看起来毫无反应。 */
