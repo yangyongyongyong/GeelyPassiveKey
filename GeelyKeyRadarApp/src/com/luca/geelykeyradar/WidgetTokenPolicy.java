@@ -24,16 +24,28 @@ final class WidgetTokenPolicy {
     }
 
     /**
-     * 在发送前选择唯一通道。通知 token 可用时不再检查或发送 Widget；
+     * 在发送前选择唯一通道。通知 token 可用且快照新鲜时优先通知；
+     * 通知快照已过期但官方小组件 token 与锁态仍新鲜时，改用小组件，避免点击旧通知按钮。
      * Widget 只有显式启用、token 已捕获且锁态门控通过时才可选。
      */
     static Route selectRoute(PassiveKeyLogic.Action action, boolean notificationAvailable,
                              boolean widgetEnabled, boolean widgetTokenAvailable,
                              String lockHint, long lockHintAtMs, long nowMs) {
-        if (notificationAvailable) return Route.NOTIFICATION;
-        if (!widgetEnabled || !widgetTokenAvailable) return Route.NONE;
-        return canUseToggle(action, lockHint, lockHintAtMs, nowMs)
-                ? Route.WIDGET : Route.NONE;
+        return selectRoute(action, notificationAvailable, false, widgetEnabled,
+                widgetTokenAvailable, lockHint, lockHintAtMs, nowMs);
+    }
+
+    static Route selectRoute(PassiveKeyLogic.Action action, boolean notificationAvailable,
+                             boolean notificationTokenStale, boolean widgetEnabled,
+                             boolean widgetTokenAvailable, String lockHint, long lockHintAtMs,
+                             long nowMs) {
+        boolean widgetUsable = widgetEnabled && widgetTokenAvailable
+                && canUseToggle(action, lockHint, lockHintAtMs, nowMs);
+        if (notificationAvailable && !(notificationTokenStale && widgetUsable)) {
+            return Route.NOTIFICATION;
+        }
+        if (widgetUsable) return Route.WIDGET;
+        return notificationAvailable ? Route.NOTIFICATION : Route.NONE;
     }
 
     /** 返回通知优先路由被拒绝时的可记录原因；空字符串表示可选。 */

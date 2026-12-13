@@ -7,7 +7,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 本车及多车车库蓝牙身份的本地持久化。
@@ -40,6 +43,8 @@ final class VehicleIdentityStore {
     private static final String KEY_CONNECT_DBM = "connect_dbm";
     private static final String KEY_WIDGET_FALLBACK_ENABLED = "widget_fallback_enabled";
     private static final String KEY_POWER_SAVE_ENABLED = "power_save_mode_enabled";
+    private static final String KEY_WIFI_PAUSE_ENABLED = "wifi_pause_scan_enabled";
+    private static final String KEY_WIFI_PAUSE_SSIDS = "wifi_pause_scan_ssids";
     private static final String KEY_UNLOCK_ON_OFFICIAL_CONNECT = "unlock_on_official_connect";
     private static final String KEY_SCAN_STABILITY_MODE = "scan_stability_mode";
     private static final String KEY_TRY_2M_PHY = "try_2m_phy";
@@ -439,6 +444,27 @@ final class VehicleIdentityStore {
     /** 保存智能省电模式开关，不改变四项触发参数或车库配置。 */
     void setPowerSaveEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_POWER_SAVE_ENABLED, enabled).apply();
+    }
+
+    /** Wi-Fi 驻留暂停扫描默认关闭；开启后仅在指定 Wi-Fi 稳定连接且车辆安静时暂停 BLE 扫描。 */
+    boolean isWifiPauseEnabled() {
+        return prefs.getBoolean(KEY_WIFI_PAUSE_ENABLED, false);
+    }
+
+    void setWifiPauseEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_WIFI_PAUSE_ENABLED, enabled).apply();
+    }
+
+    /** 用户指定的 Wi-Fi 名单，支持多个；统一去空、去重并去掉系统引号。 */
+    List<String> getWifiPauseSsids() {
+        Set<String> stored = prefs.getStringSet(KEY_WIFI_PAUSE_SSIDS, null);
+        return WifiPausePolicy.sanitizeSsidList(stored);
+    }
+
+    void setWifiPauseSsids(Collection<String> ssids) {
+        Set<String> normalized = new LinkedHashSet<>(WifiPausePolicy.sanitizeSsidList(ssids));
+        // SharedPreferences 会把返回的 Set 实例共享给调用方，写入时始终创建新副本。
+        prefs.edit().putStringSet(KEY_WIFI_PAUSE_SSIDS, new LinkedHashSet<>(normalized)).apply();
     }
 
     /** 官方小组件备用控制默认关闭，必须由用户在设置页显式启用。 */

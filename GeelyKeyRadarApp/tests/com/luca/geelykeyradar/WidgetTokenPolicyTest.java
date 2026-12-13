@@ -45,6 +45,24 @@ final class WidgetTokenPolicyTest {
                         "LOCKED", now - WidgetTokenPolicy.MAX_LOCK_HINT_AGE_MS - 1L, now)
                         == WidgetTokenPolicy.Route.NONE,
                 "stale widget state must not route");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.LOCK, true, true, true, true,
+                        "UNLOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.WIDGET,
+                "旧通知快照 + 新鲜小组件应优先用小组件上锁");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.LOCK, true, true, true, false,
+                        "UNLOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.NOTIFICATION,
+                "旧通知快照但小组件不可用时仍走通知");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.LOCK, true, true, true, true,
+                        "LOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.NOTIFICATION,
+                "小组件锁态已是 LOCKED 时不得再用 toggle 上锁");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.UNLOCK, true, true, true, true,
+                        "LOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.WIDGET,
+                "旧通知快照 + 新鲜小组件应优先用小组件解锁");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.UNLOCK, true, true, true, true,
+                        "UNLOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.NOTIFICATION,
+                "小组件锁态仍是 UNLOCKED 时不得再用 toggle 解锁");
+        check(WidgetTokenPolicy.selectRoute(PassiveKeyLogic.Action.LOCK, true, false, true, true,
+                        "UNLOCKED", now - 1000L, now) == WidgetTokenPolicy.Route.NOTIFICATION,
+                "新鲜通知 token 仍必须优先于小组件");
         System.out.println("WidgetTokenPolicyTest OK");
     }
 

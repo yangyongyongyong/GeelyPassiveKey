@@ -40,16 +40,18 @@ final class LockDeliveryPolicy {
         return Math.max(tokenAgeMs, notificationAgeMs);
     }
 
-    /** 只有实际使用历史缓存 token 时才允许复核；当前 View 或当前 PI 成功均不得再次上锁。 */
+    /**
+     * 只要本次上锁使用的通知快照已过期（无论来自当前 View 还是历史缓存），
+     * 且尚未看到上锁回执，就允许一次显式复核：旧通知按钮的 SENT 只能证明投递，
+     * 不能证明车辆执行。新鲜通知 token 仍不重复发送，避免正常上锁被双发。
+     */
     static boolean shouldScheduleRetry(PassiveKeyLogic.Action action, boolean delivered,
-                                       boolean staleToken, boolean cachedTokenTransport,
-                                       boolean autoLock, String lockHint) {
+                                       boolean staleToken, boolean autoLock, String lockHint) {
         return action == PassiveKeyLogic.Action.LOCK
                 && delivered
                 && autoLock
                 && !"LOCKED".equals(lockHint)
-                && staleToken
-                && cachedTokenTransport;
+                && staleToken;
     }
 
     /** 到达重试时刻后，必须仍满足安全条件；任何条件变化都放弃，不累计第三次发送。 */

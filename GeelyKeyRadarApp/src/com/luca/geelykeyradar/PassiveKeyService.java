@@ -30,6 +30,10 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.BatteryManager;
 import android.os.Binder;
 import android.os.Build;
@@ -43,6 +47,7 @@ import android.util.Log;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -90,6 +95,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private static final long DIAGNOSTIC_INTERVAL_MS = 5000L;
     private static final long HEARTBEAT_INTERVAL_MS = 30000L;
     private static final long MANUAL_CLICK_GAP_MS = 2000L;
+    /** 前台通知文案不变时最多 10 分钟重发一次，避免无意义的系统通知唤醒。 */
+    private static final long NOTIFICATION_KEEPALIVE_MS = 10 * 60 * 1000L;
+    /** 上锁后等待官方锁态回执的确认窗口；与旧 token 复核共用六秒。 */
+    private static final long LOCK_CONFIRMATION_WINDOW_MS = 6_000L;
+    /** 上锁未确认时在常驻通知中持续提示的时长。 */
+    private static final long LOCK_UNCONFIRMED_ALERT_MS = 3 * 60 * 1000L;
 
     private static volatile boolean running = false;
     private static volatile PassiveKeyService instance;
@@ -113,6 +124,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private long lockDeliveryRetryAtMs = 0L;
     private int lockDeliveryRetryRequestId = 0;
     private String lockDeliveryRetryReason = "";
+    /** 小组件上锁或通知复核后，等待官方锁态回执的最后检查时刻。 */
+    private volatile long lockVerifyAtMs = 0L;
+    private volatile int lockVerifyRequestId = 0;
+    private volatile long lockUnconfirmedAlertUntilMs = 0L;
+    private volatile String lockUnconfirmedReason = "";
     private final LiveActivityTrace liveTrace = new LiveActivityTrace();
     private final Runnable notificationStateListener = this::handleOfficialNotificationUpdate;
     private final Runnable compatibilityCaptureTimeout = () -> finishCompatibilityCapture("duration_elapsed");
@@ -136,6 +152,18 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private volatile boolean serviceEnabled = true;
     private volatile boolean blockWhenCharging = true;
     private volatile boolean powerSaveEnabled = false;
+    private volatile boolean wifiPauseEnabled = false;
+    private volatile List<String> wifiPauseSsids = new ArrayList<>();
+    private volatile String currentWifiSsid = "";
+    private volatile boolean wifiPaused = false;
+    private volatile long wifiMatchedSinceMs = 0L;
+    private volatile long wifiProbeUntilMs = 0L;
+    private volatile long lastWifiProbeAtMs = 0L;
+    private long lastWifiProbeLogAtMs = 0L;
+    private volatile boolean wifiSampleDirty = true;
+    private long lastWifiSampleAtMs = 0L;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback wifiNetworkCallback;
     private volatile boolean unlockOnOfficialConnect = false;
     private volatile boolean wiredCharging = false;
     private volatile float unlockDbm = VehicleIdentityStore.DEFAULT_UNLOCK_DBM;
@@ -219,6 +247,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private long lastGattAttemptAtMs = 0L;
     private volatile long lastGeelyConnectedAtMs = 0L;
     private volatile long lastNotificationUpdateAtMs = 0L;
+    private String lastNotifiedText = "";
+    private long lastNotificationPostedAtMs = 0L;
     private long lastListenerRebindAtMs = 0L;
     private long lastInteractiveResumeAtMs = 0L;
     private long lastInteractiveWakeAtMs = 0L;
@@ -312,6 +342,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public boolean powerSaveEnabled;
         public boolean unlockOnOfficialConnect;
         public boolean powerSaveAwayIdle;
+        public boolean wifiPauseEnabled;
+        public boolean wifiPaused;
+        public String currentWifiSsid = "";
+        public int wifiPauseSsidCount;
+        public boolean wifiSsidPermission;
         public String scanPowerMode = "LOW_LATENCY";
         public String scanMatchMode = "AGGRESSIVE";
         public boolean try2mPhy;
@@ -439,6 +474,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         serviceEnabled = identityStore.isServiceEnabled();
         blockWhenCharging = identityStore.isBlockWhenChargingEnabled();
         powerSaveEnabled = identityStore.isPowerSaveEnabled();
+        wifiPauseEnabled = identityStore.isWifiPauseEnabled();
+        wifiPauseSsids = identityStore.getWifiPauseSsids();
         unlockOnOfficialConnect = identityStore.isUnlockOnOfficialConnectEnabled();
         try2mPhy = identityStore.isTry2mPhyEnabled();
         autoUnlock = identityStore.isAutoUnlockEnabled();
@@ -469,6 +506,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         initProximitySensor();
         refreshWiredChargingState(null);
         registerSystemReceiver();
+        registerWifiNetworkCallback();
+        refreshWifiPauseState(SystemClock.elapsedRealtime());
         KeyNotificationBridgeService.setStateListener(notificationStateListener);
         KeyNotificationBridgeService.setControlContext(this);
         KeyNotificationBridgeService.markGattAuthReady(false);
@@ -529,6 +568,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         WidgetTokenBridge.stop();
         running = false;
         instance = null;
+        unregisterWifiNetworkCallback();
+        wifiPaused = false;
         handler.removeCallbacksAndMessages(null);
         stopBleScan();
         clearWakeState();
@@ -602,6 +643,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.powerSaveEnabled = powerSaveEnabled;
         status.unlockOnOfficialConnect = unlockOnOfficialConnect;
         status.powerSaveAwayIdle = isAwayIdleState(now);
+        status.wifiPauseEnabled = wifiPauseEnabled;
+        status.wifiPaused = wifiPaused;
+        status.currentWifiSsid = currentWifiSsid;
+        status.wifiPauseSsidCount = wifiPauseSsids == null ? 0 : wifiPauseSsids.size();
+        status.wifiSsidPermission = WifiSsidReader.hasSsidPermission(this);
         status.scanPowerMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
                 ? "BALANCED" : "LOW_LATENCY";
         status.scanMatchMode = activeScanMatchMode;
@@ -1140,6 +1186,206 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         updateNotificationIfNeeded(true);
     }
 
+    /** Wi-Fi 驻留暂停扫描总开关；开启后仅在指定 Wi-Fi 稳定连接且车辆安静时暂停 BLE 扫描。 */
+    public void setWifiPauseEnabled(boolean enabled) {
+        wifiPauseEnabled = enabled;
+        identityStore.setWifiPauseEnabled(enabled);
+        wifiSampleDirty = true;
+        if (!enabled) {
+            wifiMatchedSinceMs = 0L;
+            wifiProbeUntilMs = 0L;
+        }
+        long now = SystemClock.elapsedRealtime();
+        boolean paused = refreshWifiPauseState(now);
+        if (paused && isScanning) {
+            stopBleScan();
+        } else if (!paused && serviceEnabled && !isScanning) {
+            handler.removeCallbacks(restartScanRunnable);
+            nextScanRetryAtMs = 0L;
+            startBleScan();
+        }
+        DiagnosticLog.event("Power", "WIFI_PAUSE_SET",
+                "enabled=" + enabled + " paused=" + paused
+                        + " list=" + (wifiPauseSsids == null ? 0 : wifiPauseSsids.size()));
+        appendLog("Wi-Fi 驻留省电: " + (enabled
+                ? "开（连接指定 Wi-Fi 时暂停扫描，保留每 15~30 秒短探测）"
+                : "关（保持正常扫描）"));
+        updateNotificationIfNeeded(true);
+    }
+
+    /** 更新 Wi-Fi 名单（支持多个）；名单变化后重新等待 20 秒稳定期再暂停。 */
+    public void setWifiPauseSsids(Collection<String> ssids) {
+        wifiPauseSsids = WifiPausePolicy.sanitizeSsidList(ssids);
+        identityStore.setWifiPauseSsids(wifiPauseSsids);
+        wifiSampleDirty = true;
+        wifiMatchedSinceMs = 0L;
+        wifiProbeUntilMs = 0L;
+        long now = SystemClock.elapsedRealtime();
+        boolean paused = refreshWifiPauseState(now);
+        if (!paused && serviceEnabled && !isScanning) {
+            handler.removeCallbacks(restartScanRunnable);
+            nextScanRetryAtMs = 0L;
+            startBleScan();
+        }
+        DiagnosticLog.event("Power", "WIFI_PAUSE_LIST_SET",
+                "count=" + wifiPauseSsids.size() + " paused=" + paused);
+        appendLog("Wi-Fi 省电名单已更新: " + wifiPauseSsids.size() + " 个网络");
+        updateNotificationIfNeeded(true);
+    }
+
+    public List<String> getWifiPauseSsids() {
+        return new ArrayList<>(wifiPauseSsids);
+    }
+
+    public boolean isWifiPauseEnabled() {
+        return wifiPauseEnabled;
+    }
+
+    public boolean isWifiPaused() {
+        return wifiPaused;
+    }
+
+    public String getCurrentWifiSsid() {
+        return currentWifiSsid;
+    }
+
+    /** 注册默认网络回调：Wi-Fi 断开/切换时立即恢复扫描，不等下一次轮询。 */
+    private void registerWifiNetworkCallback() {
+        try {
+            if (wifiNetworkCallback != null) return;
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onWifiNetworkChanged();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    onWifiNetworkChanged();
+                }
+            };
+            // 只监听 Wi-Fi 网络本身，不依赖它是否是默认网络（Wi-Fi 无外网时默认网络可能是蜂窝）。
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
+        } catch (Throwable error) {
+            wifiNetworkCallback = null;
+            DiagnosticLog.bridgeError("Power", "WIFI_CALLBACK_ERROR", error);
+        }
+    }
+
+    private void unregisterWifiNetworkCallback() {
+        if (wifiNetworkCallback == null || connectivityManager == null) return;
+        try {
+            connectivityManager.unregisterNetworkCallback(wifiNetworkCallback);
+        } catch (Throwable ignored) {
+        }
+        wifiNetworkCallback = null;
+    }
+
+    /** 网络回调可能在 1 秒内多次触发，合并到一次 300ms 后的重新判定。 */
+    private void onWifiNetworkChanged() {
+        handler.removeCallbacks(wifiReevaluateRunnable);
+        handler.postDelayed(wifiReevaluateRunnable, 300L);
+    }
+
+    private final Runnable wifiReevaluateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || !serviceEnabled) return;
+            long now = SystemClock.elapsedRealtime();
+            boolean wasPaused = wifiPaused;
+            wifiSampleDirty = true;
+            boolean paused = refreshWifiPauseState(now);
+            if (paused && !wasPaused) {
+                if (isScanning) stopBleScan();
+            } else if (!paused && wasPaused && !isScanning) {
+                startBleScan();
+            }
+            DiagnosticLog.detail("Power", "WIFI_RECHECK", "paused=" + paused
+                    + " ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                    + " scanning=" + isScanning);
+        }
+    };
+
+    /**
+     * 重新读取 Wi-Fi 并计算暂停状态。
+     *
+     * @return 当前是否应暂停 BLE 扫描
+     */
+    private boolean refreshWifiPauseState(long now) {
+        if (!wifiPauseEnabled || !serviceEnabled || !running) {
+            wifiPaused = false;
+            wifiMatchedSinceMs = 0L;
+            wifiProbeUntilMs = 0L;
+            currentWifiSsid = "";
+            return false;
+        }
+        boolean sampleDue = wifiSampleDirty || lastWifiSampleAtMs == 0L
+                || now < lastWifiSampleAtMs
+                || (now - lastWifiSampleAtMs) >= WifiPausePolicy.SSID_SAMPLE_INTERVAL_MS;
+        if (sampleDue) {
+            wifiSampleDirty = false;
+            lastWifiSampleAtMs = now;
+            currentWifiSsid = WifiSsidReader.readCurrent(this);
+            if (!WifiPausePolicy.matches(wifiPauseSsids, currentWifiSsid)) {
+                wifiMatchedSinceMs = 0L;
+            } else if (wifiMatchedSinceMs <= 0L) {
+                wifiMatchedSinceMs = now;
+            }
+        }
+        long lastVehicleActivityAtMs = Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs);
+        // 兼容原始抓包与广播周期测试都依赖连续扫描，暂停逻辑不得打断它们；结束后再重新判定。
+        boolean pause = compatibilityCaptureSession == null && !broadcastPeriodProbe.isActive()
+                && WifiPausePolicy.shouldPauseScan(
+                wifiPauseEnabled, serviceEnabled, wifiPauseSsids, currentWifiSsid,
+                geelyConnected, gattConnected,
+                pendingControl.getAction() != PassiveKeyLogic.Action.NONE,
+                !wakeGate.activeAddress().isEmpty(),
+                lastVehicleActivityAtMs, wifiMatchedSinceMs, now);
+        if (pause != wifiPaused) {
+            wifiPaused = pause;
+            if (!pause) {
+                wifiProbeUntilMs = 0L;
+            }
+            DiagnosticLog.event("Power", pause ? "WIFI_PAUSE_ENTER" : "WIFI_PAUSE_EXIT",
+                    "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                            + " list=" + (wifiPauseSsids == null ? 0 : wifiPauseSsids.size())
+                            + " vehicle_age_ms=" + age(now, lastVehicleActivityAtMs)
+                            + " official=" + geelyConnected + " gatt=" + gattConnected
+                            + " screen_on=" + screenOn);
+            if (!pause && serviceEnabled && !isScanning) {
+                // Wi-Fi 断开或车辆出现时立即恢复扫描，不等下一次自动重启窗口。
+                handler.removeCallbacks(restartScanRunnable);
+                nextScanRetryAtMs = 0L;
+                startBleScan();
+            }
+        }
+        return wifiPaused;
+    }
+
+    /** 暂停窗口内（两次短探测之间）禁止启动任何 BLE 扫描。 */
+    private boolean isWifiScanSuspended(long now) {
+        return wifiPaused && now >= wifiProbeUntilMs;
+    }
+
+    /** 亮屏/解锁等交互窗口允许提前做一次短探测，尽快发现走向车辆的用户。 */
+    private void requestWifiProbe(long now, String reason) {
+        if (!wifiPaused) return;
+        lastWifiProbeAtMs = now;
+        wifiProbeUntilMs = now + WifiPausePolicy.PROBE_DURATION_MS;
+        if (!isScanning) {
+            handler.removeCallbacks(restartScanRunnable);
+            nextScanRetryAtMs = 0L;
+            startBleScan();
+        }
+        DiagnosticLog.detail("Power", "WIFI_PAUSE_PROBE",
+                "reason=" + reason + " window_ms=" + WifiPausePolicy.PROBE_DURATION_MS);
+    }
+
     public void setBlockWhenChargingEnabled(boolean enabled) {
         blockWhenCharging = enabled;
         identityStore.setBlockWhenChargingEnabled(enabled);
@@ -1217,8 +1463,16 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             GeelyBridge.bindKeepAlive(this);
             ServiceWatchdogReceiver.schedule(this);
             KeyNotificationBridgeService.ensureRebound(this);
+            refreshWifiPauseState(SystemClock.elapsedRealtime());
             startBleScan();
         } else {
+            wifiPaused = false;
+            wifiMatchedSinceMs = 0L;
+            wifiProbeUntilMs = 0L;
+            lockUnconfirmedAlertUntilMs = 0L;
+            lockUnconfirmedReason = "";
+            lockVerifyAtMs = 0L;
+            lockVerifyRequestId = 0;
             WidgetTokenBridge.stop();
             ServiceWatchdogReceiver.cancel(this);
             stopBleScan();
@@ -1492,6 +1746,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (!serviceEnabled) {
             return;
         }
+        // Wi-Fi 驻留暂停期间只允许周期性短探测窗口开启扫描。
+        if (isWifiScanSuspended(SystemClock.elapsedRealtime())) {
+            return;
+        }
         if (!hasBluetoothPermission()) {
             appendLog("缺少蓝牙扫描/连接权限，等待授权");
             diagnostics.increment("scan_permission_denied");
@@ -1543,10 +1801,13 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             if (continuousScanStartedAtWallMs <= 0L) {
                 continuousScanStartedAtWallMs = System.currentTimeMillis();
             }
-            String modeLabel = androidScanMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY";
-            DiagnosticLog.detail("Scan", "SCAN_START", "filters=" + filters.size() + " filter_mode=" + plan.mode
-                    + " mode=" + modeLabel + " report_delay_ms=0 " + environmentDiagnostic());
-            appendDiagnostic("开始硬件过滤扫描(" + modeLabel + ") · " + plan.mode);
+            // Wi-Fi 短探测每 15~30 秒一次，不能照常写完整 SCAN_START 诊断，否则日志写入本身成为耗电项。
+            if (!wifiPaused) {
+                String modeLabel = androidScanMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY";
+                DiagnosticLog.detail("Scan", "SCAN_START", "filters=" + filters.size() + " filter_mode=" + plan.mode
+                        + " mode=" + modeLabel + " report_delay_ms=0 " + environmentDiagnostic());
+                appendDiagnostic("开始硬件过滤扫描(" + modeLabel + ") · " + plan.mode);
+            }
             syncSystemAuxScan(plan, androidScanMode, now);
             updateNotificationIfNeeded(true);
         } catch (SecurityException se) {
@@ -1660,18 +1921,24 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 // 首次健康重建说明系统回调已停滞；连续区间从恢复后的下一次SCAN_START重新起算。
                 continuousScanStartedAtWallMs = 0L;
             }
-            DiagnosticLog.event("Scan", "SCAN_INTERRUPTED",
-                    "reason=" + reason
-                            + " age_ms=" + age(SystemClock.elapsedRealtime(), lastScanStartAtMs));
+            // 暂停期间的探测起停不逐次写日志；进入暂停时的 WIFI_PAUSE_ENTER 已记录原因。
+            if (!wifiPaused) {
+                DiagnosticLog.event("Scan", "SCAN_INTERRUPTED",
+                        "reason=" + reason
+                                + " age_ms=" + age(SystemClock.elapsedRealtime(), lastScanStartAtMs));
+            }
         }
-        DiagnosticLog.detail("Scan", "SCAN_STOP", scanDiagnostic(SystemClock.elapsedRealtime(), false));
+        if (!wifiPaused) {
+            DiagnosticLog.detail("Scan", "SCAN_STOP", scanDiagnostic(SystemClock.elapsedRealtime(), false));
+        }
     }
 
     /** 只有用户/系统明确停扫才结束“连续扫描会话”；内部重建仍属同一段连续可用期。 */
     private static boolean endsContinuousScanSession(String reason) {
         return "SERVICE_DISABLED".equals(reason)
                 || "BLUETOOTH_OFF".equals(reason)
-                || "SERVICE_STOPPED".equals(reason);
+                || "SERVICE_STOPPED".equals(reason)
+                || "WIFI_PAUSE".equals(reason);
     }
 
     /** 扫描中断原因取当前最相关的业务状态，不把正常省电重启误写成异常。 */
@@ -1680,6 +1947,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled()) return "BLUETOOTH_OFF";
         if (!running) return "SERVICE_STOPPED";
         if (compatibilityCaptureSession != null) return "COMPATIBILITY_CAPTURE_SWITCH";
+        if (wifiPaused) return "WIFI_PAUSE";
         if (consecutiveStaleScanRestarts > 0) return "HEALTH_RESTART";
         if (pendingControl.getAction() != PassiveKeyLogic.Action.NONE) return "CONTROL_RECOVERY";
         if (powerSaveEnabled && activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED) return "POWER_SAVE_MODE_SWITCH";
@@ -1693,6 +1961,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
 
     private void syncSystemAuxScan(VehicleScanPolicy.Plan plan, int androidScanMode,
                                    long now, boolean interactiveRefresh) {
+        // Wi-Fi 驻留暂停期间只用主扫描做 2.5 秒短探测；系统代扫也开一次会消耗
+        // 每 30 秒 4 次的 startScan 预算，导致探测本身被系统限频。
+        if (wifiPaused) {
+            stopSystemAuxScan();
+            return;
+        }
         boolean permission = hasBluetoothPermission();
         boolean bluetoothOn = bluetoothAdapter != null && bluetoothAdapter.isEnabled();
         if (!CompanionAuxPolicy.shouldStartSystemScan(serviceEnabled, bluetoothOn,
@@ -2756,8 +3030,12 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         if (action == PassiveKeyLogic.Action.UNLOCK) {
             clearLockDeliveryRetry("NEW_UNLOCK_REQUEST");
+            clearLockUnconfirmedAlert("NEW_UNLOCK_REQUEST");
+            clearLockVerification("NEW_UNLOCK_REQUEST");
         } else if (action == PassiveKeyLogic.Action.LOCK) {
             clearLockDeliveryRetry("NEW_LOCK_REQUEST");
+            clearLockUnconfirmedAlert("NEW_LOCK_REQUEST");
+            clearLockVerification("NEW_LOCK_REQUEST");
         }
         pendingControl.begin(action, now);
         pendingControlSignalDbm = effectiveDbm;
@@ -2783,18 +3061,38 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     /**
-     * 单次执行解锁或上锁：通知 token 优先；通知 token 明确未发送时才允许尝试
-     * 已通过安全门控的小组件 token。UNKNOWN 绝不回退，避免双发造成反向车控。
+     * 单次执行解锁或上锁：通知快照新鲜时优先通知；快照过期（常见于官方通知只在
+     * 连接时发布、之后状态变化不重新发布）时优先使用仍然新鲜的官方小组件 token。
+     * 任一通道明确未发送才回退另一通道；UNKNOWN 绝不回退，避免双发造成反向车控。
      */
     private DispatchOutcome dispatchControlOnce(PassiveKeyLogic.Action action, long now, boolean manual) {
+        return dispatchControlOnce(action, now, manual, true);
+    }
+
+    /**
+     * @param allowWidgetPreference 旧通知是否允许改走小组件。上锁复核必须为 false：
+     *                              小组件是状态 toggle，若首次上锁其实已成功但锁态回执未更新，
+     *                              再 toggle 一次可能把车解锁。
+     */
+    private DispatchOutcome dispatchControlOnce(PassiveKeyLogic.Action action, long now,
+                                                boolean manual, boolean allowWidgetPreference) {
         // 发送前重读当前银河通知；当前按钮优先，历史 PendingIntent 只作为有年龄标记的备用。
         KeyNotificationBridgeService.refreshActiveNotifications();
         KeyNotificationBridgeService.ControlTokenStatus tokenStatus =
                 KeyNotificationBridgeService.controlTokenStatus(action, now, System.currentTimeMillis());
-        WidgetTokenPolicy.Route route = controlRoute(action, now);
         boolean staleNotificationToken = LockDeliveryPolicy.isStaleFallback(
                 tokenStatus.currentAvailable, tokenStatus.fallbackAgeMs,
                 tokenStatus.notificationAgeMs);
+        String lockHint = currentLockHint();
+        long lockHintAt = currentLockHintAtMs();
+        boolean widgetEnabled = identityStore != null && identityStore.isWidgetFallbackEnabled();
+        boolean widgetTokenAvailable = WidgetTokenBridge.hasLockToken();
+        WidgetTokenPolicy.Route route = WidgetTokenPolicy.selectRoute(action,
+                KeyNotificationBridgeService.hasControlIntent(action),
+                allowWidgetPreference && staleNotificationToken,
+                widgetEnabled, widgetTokenAvailable, lockHint, lockHintAt, now);
+        boolean preferWidgetForStaleNotification = allowWidgetPreference
+                && route == WidgetTokenPolicy.Route.WIDGET && staleNotificationToken;
         String source = "NONE";
         String diagnostic;
         KeyNotificationBridgeService.ControlResult result;
@@ -2809,14 +3107,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     + " stale_notification_token=" + staleNotificationToken;
             if (result == KeyNotificationBridgeService.ControlResult.NOT_SENT) {
                 WidgetTokenPolicy.Route fallback = WidgetTokenPolicy.selectRoute(action, false,
-                        identityStore != null && identityStore.isWidgetFallbackEnabled(),
-                        WidgetTokenBridge.hasLockToken(),
-                        currentLockHint(),
-                        currentLockHintAtMs(), now);
+                        widgetEnabled, widgetTokenAvailable, lockHint, lockHintAt, now);
                 if (fallback == WidgetTokenPolicy.Route.WIDGET) {
-                    result = WidgetTokenBridge.triggerToggle(action,
-                            currentLockHint(),
-                            currentLockHintAtMs(), now);
+                    result = WidgetTokenBridge.triggerToggle(action, lockHint, lockHintAt, now);
                     source = "WIDGET_FALLBACK";
                     staleNotificationToken = false;
                     diagnostic = diagnostic + " fallback=" + WidgetTokenBridge.getLastDiagnostic();
@@ -2825,12 +3118,31 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 }
             }
         } else if (route == WidgetTokenPolicy.Route.WIDGET) {
-            result = WidgetTokenBridge.triggerToggle(action,
-                    currentLockHint(),
-                    currentLockHintAtMs(), now);
+            result = WidgetTokenBridge.triggerToggle(action, lockHint, lockHintAt, now);
             source = "WIDGET";
+            // 小组件成功时不再按旧通知安排复核；小组件失败回退通知时才保留旧 token 标记。
             staleNotificationToken = false;
             diagnostic = WidgetTokenBridge.getLastDiagnostic();
+            if (result == KeyNotificationBridgeService.ControlResult.NOT_SENT
+                    && KeyNotificationBridgeService.hasControlIntent(action)) {
+                KeyNotificationBridgeService.ControlResult fallbackResult = manual
+                        ? KeyNotificationBridgeService.triggerManualControlViaNotification(action)
+                        : sendNotificationControl(action);
+                if (fallbackResult != KeyNotificationBridgeService.ControlResult.NOT_SENT) {
+                    result = fallbackResult;
+                    source = tokenStatus.currentAvailable
+                            ? "NOTIFICATION" : "NOTIFICATION_FALLBACK";
+                    staleNotificationToken = LockDeliveryPolicy.isStaleFallback(
+                            tokenStatus.currentAvailable, tokenStatus.fallbackAgeMs,
+                            tokenStatus.notificationAgeMs);
+                    diagnostic = "preferred_widget_failed " + diagnostic
+                            + " fallback=" + KeyNotificationBridgeService.getLastControlDiagnostic()
+                            + " " + tokenStatus.diagnostic()
+                            + " stale_notification_token=" + staleNotificationToken;
+                    DiagnosticLog.event("Control", "CONTROL_TOKEN_FALLBACK", "action=" + action
+                            + " widget=NOT_SENT notification=" + result);
+                }
+            }
         } else {
             result = KeyNotificationBridgeService.ControlResult.NOT_SENT;
             source = "NONE";
@@ -2847,6 +3159,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 && KeyNotificationBridgeService.lastControlUsedCachedToken();
         DiagnosticLog.event("Control", "CONTROL_TOKEN_SOURCE", "action=" + action
                 + " source=" + source + " result=" + result
+                + " prefer_widget_for_stale=" + preferWidgetForStaleNotification
+                + " stale_notification_token=" + staleNotificationToken
                 + " cached_transport=" + usedCachedNotificationToken + " " + diagnostic);
         long tokenAge = LockDeliveryPolicy.effectiveAgeMs(
                 tokenStatus.currentAvailable ? tokenStatus.currentAgeMs : tokenStatus.fallbackAgeMs,
@@ -2946,6 +3260,16 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             liveTrace.add(LiveActivityTrace.Step.LOCK_CONFIRMING, now,
                     "req_id=" + sequence + " stale_token=true");
         }
+        if (action == PassiveKeyLogic.Action.LOCK
+                && result == KeyNotificationBridgeService.ControlResult.SENT
+                && ("WIDGET".equals(outcome.source) || "WIDGET_FALLBACK".equals(outcome.source))) {
+            // 小组件是状态切换，不能靠重发复核；六秒后只读锁态，未确认则提示用户手动锁车。
+            scheduleLockVerification(sequence, now, "WIDGET");
+        }
+        if (action == PassiveKeyLogic.Action.UNLOCK
+                && result == KeyNotificationBridgeService.ControlResult.SENT) {
+            clearLockUnconfirmedAlert("UNLOCK_SENT");
+        }
         String label = action == PassiveKeyLogic.Action.UNLOCK ? "解锁" : "上锁";
         if (result == KeyNotificationBridgeService.ControlResult.UNKNOWN) {
             lastAction = label + sourceLabel(outcome.source) + "发送结果不确定，已停止重发，请核实车锁";
@@ -2985,8 +3309,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         String lockHint = currentLockHint();
         if (!outcome.staleNotificationToken
                 || !LockDeliveryPolicy.shouldScheduleRetry(action, true,
-                outcome.staleNotificationToken, outcome.usedCachedNotificationToken,
-                autoLock, lockHint)) {
+                outcome.staleNotificationToken, autoLock, lockHint)) {
             DiagnosticLog.event("Control", "LOCK_RETRY_SKIPPED", "req_id=" + requestId
                     + " lock_hint=" + (lockHint.isEmpty() ? "UNKNOWN" : lockHint)
                     + " token_age_ms=" + outcome.notificationTokenAgeMs
@@ -3014,6 +3337,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (LockDeliveryPolicy.hasLockedConfirmation(lockHint)) {
             int requestId = lockDeliveryRetryRequestId;
             clearLockDeliveryRetry("LOCK_CONFIRMED");
+            clearLockUnconfirmedAlert("LOCK_CONFIRMED");
+            clearLockVerification("LOCK_CONFIRMED");
             lastAction = "车辆已确认上锁";
             liveTrace.add(LiveActivityTrace.Step.LOCK_CONFIRMED, now, "req_id=" + requestId);
             DiagnosticLog.event("Control", "LOCK_CONFIRMED", "req_id=" + requestId
@@ -3046,6 +3371,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     + " lock_hint=" + (lockHint.isEmpty() ? "UNKNOWN" : lockHint)
                     + " " + signalDiagnostic(now));
             appendLog("上锁未确认，未补发 #" + requestId + " 原因=" + reason);
+            if (shouldAlertLockUnconfirmed(reason)) {
+                raiseLockUnconfirmedAlert(reason, now);
+            }
             updateNotificationIfNeeded(true);
             return;
         }
@@ -3061,7 +3389,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 + " distance=" + distance + " lock_dbm=" + lockDbm
                 + " lock_hint=" + (lockHint.isEmpty() ? "UNKNOWN" : lockHint)
                 + " " + signalDiagnostic(now));
-        DispatchOutcome outcome = dispatchControlOnce(PassiveKeyLogic.Action.LOCK, now, false);
+        // 复核只走显式通知上锁，禁止切换成小组件 toggle，避免把已锁车辆再次解锁。
+        if (!KeyNotificationBridgeService.hasControlIntent(PassiveKeyLogic.Action.LOCK)) {
+            lastAction = "上锁复核不可用：官方通知按钮已消失，请手动锁车";
+            raiseLockUnconfirmedAlert("RETRY_NOTIFICATION_UNAVAILABLE", now);
+            updateNotificationIfNeeded(true);
+            return;
+        }
+        DispatchOutcome outcome = dispatchControlOnce(PassiveKeyLogic.Action.LOCK, now, false, false);
         lastControlResult = outcome.result.name();
         lastControlSource = outcome.source;
         lastControlDiagnostic = outcome.diagnostic;
@@ -3071,18 +3406,91 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (outcome.result == KeyNotificationBridgeService.ControlResult.NOT_SENT) {
             lastAction = "上锁复核未发送：" + WidgetTokenPolicy.displayReason(widgetRouteReason(
                     PassiveKeyLogic.Action.LOCK, now));
+            raiseLockUnconfirmedAlert("RETRY_NOT_SENT", now);
         } else if (outcome.result == KeyNotificationBridgeService.ControlResult.UNKNOWN) {
             lastAction = "上锁复核结果不确定；已停止重发，请核实车锁";
             liveTrace.add(LiveActivityTrace.Step.RESULT_UNKNOWN, now,
                     "lock_retry req_id=" + requestId + " source=" + outcome.source);
+            raiseLockUnconfirmedAlert("RETRY_RESULT_UNKNOWN", now);
         } else {
-            lastAction = "已执行一次显式上锁复核，仍未获得车锁回执";
+            lastAction = "已执行一次显式上锁复核，等待车锁回执";
             liveTrace.add(LiveActivityTrace.Step.LOCK_SENT, now,
                     "lock_retry req_id=" + requestId + " source=" + outcome.source
                             + " token_age_ms=" + outcome.notificationTokenAgeMs);
+            scheduleLockVerification(requestId, now, "RETRY_" + outcome.source);
         }
         appendLog(lastAction + " #" + requestId + " | " + signalDiagnostic(now));
         updateNotificationIfNeeded(true);
+    }
+
+    /** 这些原因说明本来就不该上锁，不应提示“上锁未确认”。 */
+    private static boolean shouldAlertLockUnconfirmed(String reason) {
+        return !"LOCK_CONFIRMED".equals(reason)
+                && !"NO_LONGER_FAR".equals(reason)
+                && !"AUTO_LOCK_DISABLED".equals(reason)
+                && !"SERVICE_DISABLED".equals(reason)
+                && !"IDENTITY_INCOMPLETE".equals(reason);
+    }
+
+    /** 小组件上锁或一次显式复核后，六秒内等待官方锁态；未确认则提示用户手动锁车。 */
+    private void scheduleLockVerification(int requestId, long now, String via) {
+        lockVerifyAtMs = now + LOCK_CONFIRMATION_WINDOW_MS;
+        lockVerifyRequestId = requestId;
+        DiagnosticLog.event("Control", "LOCK_VERIFY_SCHEDULED", "req_id=" + requestId
+                + " via=" + via + " delay_ms=" + LOCK_CONFIRMATION_WINDOW_MS);
+    }
+
+    private void resolveLockVerification(long now) {
+        if (lockVerifyAtMs <= 0L || now < lockVerifyAtMs) {
+            // 复核之后才到达的延迟锁态回执也要撤销“未确认”提示。
+            if (lockUnconfirmedAlertUntilMs > 0L
+                    && LockDeliveryPolicy.hasLockedConfirmation(currentLockHint())) {
+                clearLockUnconfirmedAlert("LATE_LOCK_CONFIRMED");
+                lastAction = "车辆已确认上锁";
+                appendLog("✓ 车辆已确认上锁（延迟回执）");
+            }
+            return;
+        }
+        int requestId = lockVerifyRequestId;
+        lockVerifyAtMs = 0L;
+        String lockHint = currentLockHint();
+        if (LockDeliveryPolicy.hasLockedConfirmation(lockHint)) {
+            clearLockUnconfirmedAlert("LOCK_CONFIRMED");
+            lastAction = "车辆已确认上锁";
+            liveTrace.add(LiveActivityTrace.Step.LOCK_CONFIRMED, now,
+                    "req_id=" + requestId + " via=VERIFY");
+            DiagnosticLog.event("Control", "LOCK_CONFIRMED", "req_id=" + requestId
+                    + " lock_hint=" + lockHint + " via=VERIFY " + signalDiagnostic(now));
+            appendLog("✓ 车辆已确认上锁 #" + requestId + "（复核）");
+            updateNotificationIfNeeded(true);
+            return;
+        }
+        raiseLockUnconfirmedAlert("NO_OFFICIAL_LOCK_CONFIRMATION", now);
+    }
+
+    private void raiseLockUnconfirmedAlert(String reason, long now) {
+        lockUnconfirmedAlertUntilMs = now + LOCK_UNCONFIRMED_ALERT_MS;
+        lockUnconfirmedReason = reason;
+        lastAction = "⚠ 上锁未确认，请在银河 App 手动锁车";
+        DiagnosticLog.event("Control", "LOCK_UNCONFIRMED_ALERT", "reason=" + reason
+                + " request_id=" + lockVerifyRequestId + " " + signalDiagnostic(now));
+        appendLog("⚠ 上锁未确认（" + reason + "），请在银河 App 手动锁车");
+        updateNotificationIfNeeded(true);
+    }
+
+    private void clearLockUnconfirmedAlert(String reason) {
+        if (lockUnconfirmedAlertUntilMs == 0L) return;
+        lockUnconfirmedAlertUntilMs = 0L;
+        lockUnconfirmedReason = "";
+        DiagnosticLog.event("Control", "LOCK_UNCONFIRMED_CLEARED", "reason=" + reason);
+        updateNotificationIfNeeded(true);
+    }
+
+    private void clearLockVerification(String reason) {
+        if (lockVerifyAtMs == 0L) return;
+        lockVerifyAtMs = 0L;
+        lockVerifyRequestId = 0;
+        DiagnosticLog.event("Control", "LOCK_VERIFY_CANCELLED", "reason=" + reason);
     }
 
     private static String lockRetryBlockReason(boolean serviceEnabled, boolean autoLock,
@@ -3961,7 +4369,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private void syncProximityListener(long now) {
         if (sensorManager == null || proximitySensor == null) return;
         long lastActivity = Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs);
-        boolean shouldKeep = PowerSavePolicy.shouldKeepProximityListener(
+        boolean shouldKeep = !wifiPaused && PowerSavePolicy.shouldKeepProximityListener(
                 powerSaveEnabled, serviceEnabled, geelyConnected, gattConnected, lastActivity, now);
         if (shouldKeep && !proximityRegistered) {
             try {
@@ -4029,6 +4437,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         screenOn = true;
         releaseWakeLock();
         WidgetTokenBridge.setPowerSaveState(powerSaveEnabled, false);
+        if (wifiPaused) requestWifiProbe(now, reason);
         if (!isScanning && bluetoothAdapter != null && bluetoothAdapter.isEnabled()) {
             handler.removeCallbacks(restartScanRunnable);
             nextScanRetryAtMs = 0L;
@@ -4036,7 +4445,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         } else {
             syncScanPowerModeIfNeeded(now, true);
         }
-        runScanHealthWatchdog(now, true);
+        if (!wifiPaused) runScanHealthWatchdog(now, true);
         KeyNotificationBridgeService.requestImmediateRecovery(this);
         handler.removeCallbacks(interactiveWakeRunnable);
         handler.postDelayed(interactiveWakeRunnable, 350L);
@@ -4331,7 +4740,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     private void syncScanPowerModeIfNeeded(long now, boolean urgentUpgrade) {
-        if (!serviceEnabled || !isScanning || compatibilityCaptureSession != null) return;
+        if (!serviceEnabled || !isScanning || compatibilityCaptureSession != null || wifiPaused) return;
         PowerSavePolicy.ScanPowerMode desired = desiredScanPowerMode(now);
         int desiredAndroidMode = desired == PowerSavePolicy.ScanPowerMode.BALANCED
                 ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
@@ -4369,7 +4778,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     private void maybeRefreshScanOnScreenOff(long now) {
-        if (!serviceEnabled || !running) return;
+        if (!serviceEnabled || !running || wifiPaused) return;
         if (!ScanHealthPolicy.shouldRefreshOnScreenOff(
                 isScanning, isOfficialConnected(), compatibilityCaptureSession != null,
                 scanStartedWhileScreenOn, now, lastScanStartAtMs, lastScanCallbackAtMs)) {
@@ -4419,15 +4828,42 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 UpdateManager.maybeAutoCheck(PassiveKeyService.this);
                 DailyActiveReporter.maybeReport(PassiveKeyService.this);
             }
+            boolean wifiPausedNow = refreshWifiPauseState(now);
+            if (wifiPausedNow) {
+                if (now < wifiProbeUntilMs) {
+                    // 短探测窗口内保持扫描，窗口结束后立即停掉。
+                    if (!isScanning) startBleScan();
+                } else {
+                    if (isScanning) stopBleScan();
+                    if (WifiPausePolicy.shouldProbe(true, lastWifiProbeAtMs, now, screenOn, false)) {
+                        lastWifiProbeAtMs = now;
+                        wifiProbeUntilMs = now + WifiPausePolicy.PROBE_DURATION_MS;
+                        if (lastWifiProbeLogAtMs == 0L
+                                || now < lastWifiProbeLogAtMs
+                                || now - lastWifiProbeLogAtMs >= 5 * 60_000L) {
+                            lastWifiProbeLogAtMs = now;
+                            DiagnosticLog.detail("Power", "WIFI_PAUSE_PROBE_CYCLE",
+                                    "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                                            + " interval_ms=" + WifiPausePolicy.probeIntervalMs(screenOn)
+                                            + " screen_on=" + screenOn
+                                            + " vehicle_age_ms=" + age(now,
+                                            Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs)));
+                        }
+                        startBleScan();
+                    }
+                }
+            }
             if (serviceEnabled && !isScanning && hasBluetoothPermission()
                     && bluetoothAdapter != null && bluetoothAdapter.isEnabled()
                     && now >= nextScanRetryAtMs
                     && !handler.hasCallbacks(restartScanRunnable)
+                    && !isWifiScanSuspended(now)
                     && (now - lastScanRecoveryAtMs) >= 2000L) {
                 lastScanRecoveryAtMs = now;
                 startBleScan();
             }
             if (serviceEnabled && running && compatibilityCaptureSession == null
+                    && !wifiPausedNow
                     && now >= nextSystemAuxRetryAtMs) {
                 VehicleScanPolicy.Plan desiredAuxPlan = buildDesiredScanPlan();
                 PowerSavePolicy.ScanPowerMode desiredAuxPower = desiredScanPowerMode(now);
@@ -4458,6 +4894,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             requestScanFilterRefresh();
             processPendingControl(false);
             resolveLockDeliveryRetry(now);
+            resolveLockVerification(now);
             if (logic.onTick(now, notifConnected, isDriving(now) || isChargingBlocked())) {
                 appendLog("🔄 已离开车辆且蓝牙断开满 12s，已重新武装下一次靠近自动解锁");
             }
@@ -4472,11 +4909,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 appendLog("银河钥匙已连接，但测距暂无新样本，无法判定远离 | " + signalDiagnostic(now));
             }
             boolean awayIdle = isAwayIdleState(now);
-            WidgetTokenBridge.setPowerSaveState(powerSaveEnabled, awayIdle);
+            // Wi-Fi 暂停期间同样放宽小组件轮询，避免暂停扫描却仍被高频 token 轮询唤醒。
+            WidgetTokenBridge.setPowerSaveState(powerSaveEnabled || wifiPausedNow,
+                    awayIdle || wifiPausedNow);
             syncProximityListener(now);
             syncScanPowerModeIfNeeded(now, false);
             refreshWakeLock(now);
-            if (!(powerSaveEnabled && activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED && !screenOn)) {
+            if (!wifiPausedNow
+                    && !(powerSaveEnabled && activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED && !screenOn)) {
                 runScanHealthWatchdog(now, false);
             }
             updateNotificationIfNeeded(false);
@@ -4487,6 +4927,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     !wakeGate.activeAddress().isEmpty(),
                     Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs),
                     lastInteractiveAtMs, lastScreenOffAtMs, now);
+            if (wifiPausedNow) {
+                tickDelayMs = Math.min(tickDelayMs, WifiPausePolicy.PAUSED_TICK_INTERVAL_MS);
+            }
             handler.postDelayed(this, tickDelayMs);
         }
     };
@@ -4552,13 +4995,29 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     : "通知桥接未绑定 · 点此打开App修复";
         } else if (!geelyConnected) {
             text = identity == null ? "正在学习本车蓝牙身份" : "等待银河蓝牙连接 · " + lastZone;
+            if (wifiPaused) {
+                // 不在锁屏可见的常驻通知里暴露家庭/公司 Wi-Fi 名称。
+                text = "Wi-Fi 驻留省电 · 已暂停蓝牙扫描";
+            }
         } else {
             text = "银河已连接 · " + lastZone;
         }
+        if (now < lockUnconfirmedAlertUntilMs) {
+            // 上锁指令已交付但官方锁态未确认：优先让用户在离开前看到并手动补锁。
+            text = "⚠ 上锁未确认 · 请用银河 App 手动锁车";
+        }
+        // 文案未变化时不再调用 notify。此前每 2 秒无脑重发，17 小时产生约 1.7 万次
+        // NotificationManager 唤醒；仅保留 10 分钟一次的低频保活，防止极少数 ROM 回收常驻通知。
+        boolean keepAliveDue = lastNotificationPostedAtMs <= 0L
+                || now < lastNotificationPostedAtMs
+                || (now - lastNotificationPostedAtMs) >= NOTIFICATION_KEEPALIVE_MS;
+        if (text.equals(lastNotifiedText) && !keepAliveDue) return;
         try {
             NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
                 manager.notify(NOTIFICATION_ID, buildNotification(text));
+                lastNotifiedText = text;
+                lastNotificationPostedAtMs = now;
             }
         } catch (Throwable ignored) {
         }
@@ -4728,6 +5187,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         try {
             Runtime runtime = Runtime.getRuntime();
             return "run=" + serviceRun + " enabled=" + serviceEnabled + " power_save=" + powerSaveEnabled
+                    + " wifi_pause=" + wifiPauseEnabled + " wifi_paused=" + wifiPaused
+                    + " wifi_ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
                     + " scan_power=" + (activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY")
                     + " unlock_on_connect=" + unlockOnOfficialConnect + " auto_unlock=" + autoUnlock
                     + " auto_lock=" + autoLock + " connect_dbm=" + connectDbm

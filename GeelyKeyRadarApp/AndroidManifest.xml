@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.luca.geelykeyradar"
-    android:versionCode="635"
-    android:versionName="4.6.35-min">
+    android:versionCode="636"
+    android:versionName="4.6.36-min">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -22,9 +22,9 @@
     <uses-permission
         android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+    <!-- Android 10/11 扫描 BLE 需要定位；Android 12+ 仅用于读取 Wi-Fi 名称（Wi-Fi 驻留省电）。 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <!-- Android 12+ BLE 扫描/连接 -->
     <uses-permission
