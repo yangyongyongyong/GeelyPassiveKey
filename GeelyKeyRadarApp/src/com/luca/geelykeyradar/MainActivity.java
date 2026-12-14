@@ -74,6 +74,7 @@ public class MainActivity extends Activity {
     private static final int REQUEST_WIDGET_CONFIGURE = 1006;
     private static final int REQUEST_RANGING_PERMISSION = 1007;
     private static final int REQUEST_WIFI_SSID_PERMISSION = 1008;
+    private static final int REQUEST_WIFI_NEARBY_PERMISSION = 1009;
     private static final ExecutorService LOG_EXPORT_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final ExecutorService LOG_UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final AtomicBoolean LOG_EXPORT_BUSY = new AtomicBoolean();
@@ -186,6 +187,11 @@ public class MainActivity extends Activity {
     private Switch blockChargingSwitch;
     private Switch powerSaveSwitch;
     private Switch wifiPauseSwitch;
+    private Switch wifiNearbySwitch;
+    private TextView wifiNearbyStatusView;
+    private Button wifiNearbyManageButton;
+    private Button wifiNearbyAddButton;
+    private boolean pendingWifiNearbyPermission;
     private TextView wifiPauseStatusView;
     private Button wifiPauseManageButton;
     private Button wifiPauseAddButton;
@@ -911,6 +917,72 @@ public class MainActivity extends Activity {
         wifiCard.addView(text("读取 Wi-Fi 名称需要精确定位权限并开启系统定位；本应用只比较名称，"
                 + "不保存或上传位置与周边网络列表。名单可添加多个 Wi-Fi。",
                 12, COLOR_MUTED, Typeface.NORMAL), supportLp());
+
+        // ===== 通道 2：附近存在指定 Wi-Fi（不必连接）=====
+        View nearbyDivider = new View(this);
+        nearbyDivider.setBackgroundColor(COLOR_OUTLINE);
+        LinearLayout.LayoutParams nearbyDividerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        nearbyDividerLp.topMargin = dp(14);
+        nearbyDividerLp.bottomMargin = dp(12);
+        wifiCard.addView(nearbyDivider, nearbyDividerLp);
+        wifiNearbySwitch = switchToggle();
+        settingSwitches = true;
+        wifiNearbySwitch.setChecked(new VehicleIdentityStore(this).isWifiNearbyPauseEnabled());
+        settingSwitches = false;
+        wifiNearbySwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingSwitches) return;
+            VehicleIdentityStore store = new VehicleIdentityStore(MainActivity.this);
+            if (service != null) {
+                service.setWifiNearbyEnabled(isChecked);
+            } else {
+                store.setWifiNearbyPauseEnabled(isChecked);
+            }
+            if (isChecked) {
+                if (!ensureWifiNearbyReady()) {
+                    // 权限缺失时 ensure 已发起申请；避免开关看起来已开启却不生效。
+                    if (wifiNearbySwitch != null && !WifiNearbyScanner.hasScanPermission(MainActivity.this)) {
+                        settingSwitches = true;
+                        wifiNearbySwitch.setChecked(false);
+                        settingSwitches = false;
+                        if (service != null) {
+                            service.setWifiNearbyEnabled(false);
+                        } else {
+                            store.setWifiNearbyPauseEnabled(false);
+                        }
+                    }
+                } else if (store.getWifiNearbySsids().isEmpty()) {
+                    Toast.makeText(MainActivity.this,
+                            "请先添加至少一个 Wi-Fi 名称，否则不会因周边网络暂停扫描",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            refreshUi();
+        });
+        addSwitchRow(wifiCard, "附近有指定 Wi-Fi 时暂停扫描",
+                "不必连接：周边出现名单内 Wi-Fi 时认为不在车辆旁，暂停连续扫描（保留低频短探测）",
+                wifiNearbySwitch, false);
+        wifiNearbyStatusView = text("正在读取周边 Wi-Fi…", 12, COLOR_MUTED, Typeface.NORMAL);
+        wifiNearbyStatusView.setLineSpacing(dp(2), 1.08f);
+        wifiCard.addView(wifiNearbyStatusView, supportLp());
+        LinearLayout nearbyActionRow = new LinearLayout(this);
+        nearbyActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        wifiNearbyAddButton = tonalButton("记录当前 Wi-Fi（附近）");
+        wifiNearbyAddButton.setOnClickListener(v -> addCurrentNearbyWifi());
+        wifiNearbyManageButton = outlinedButton("管理附近名单");
+        wifiNearbyManageButton.setOnClickListener(v -> showWifiNearbyListDialog());
+        LinearLayout.LayoutParams nearbyAddLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        LinearLayout.LayoutParams nearbyManageLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        nearbyManageLp.leftMargin = dp(8);
+        nearbyActionRow.addView(wifiNearbyAddButton, nearbyAddLp);
+        nearbyActionRow.addView(wifiNearbyManageButton, nearbyManageLp);
+        LinearLayout.LayoutParams nearbyRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nearbyRowLp.topMargin = dp(10);
+        wifiCard.addView(nearbyActionRow, nearbyRowLp);
+        wifiCard.addView(text("该判定是尽力而为：受系统扫描缓存、定位权限与同名 AP 影响。需要精确定位时"
+                + "可记录当前 BSSID，排除隔壁同名网络。本应用不保存或上传周边网络列表。",
+                12, COLOR_MUTED, Typeface.NORMAL), supportLp());
         controlsPage.addView(wifiCard, cardLp());
 
         addSection(controlsPage, "距离判定");
@@ -1440,6 +1512,7 @@ public class MainActivity extends Activity {
         refreshUpdateUi(update);
         refreshWidgetUi(status);
         refreshWifiPauseUi(status);
+        refreshWifiNearbyUi(status);
         refreshOverview(status, audit, update);
         refreshRecentControlHistory(status);
 
@@ -1477,7 +1550,12 @@ public class MainActivity extends Activity {
                                     ? (status.wifiPaused ? "已暂停连续扫描"
                                     : "监听中") + " · " + (status.currentWifiSsid.isEmpty()
                                     ? "Wi-Fi 未读取" : status.currentWifiSsid)
-                                    : "关闭") + "\n"
+                                    : "关闭")
+                            + (status.wifiNearbyEnabled
+                                    ? " · 附近判定 " + (status.wifiPausedByNearby ? "已命中"
+                                    : (status.wifiNearbyHit ? "正在确认" : "监听中"))
+                                    + "（" + status.wifiNearbySsidCount + " 个）"
+                                    : "") + "\n"
                             + "蓝牙扫描：" + scanStateText(status) + "\n"
                             + "有线充电：" + (status.wiredCharging
                                     ? (status.blockWhenCharging ? "已插线 (禁控保护中)" : "已插线 (未禁控)")
@@ -3331,6 +3409,20 @@ public class MainActivity extends Activity {
                 // 授权弹窗关闭后再读，避免部分 ROM 在回调瞬间尚未更新权限状态。
                 handler.postDelayed(this::addCurrentWifiToPauseList, 350L);
             }
+        } else if (requestCode == REQUEST_WIFI_NEARBY_PERMISSION) {
+            boolean granted = WifiNearbyScanner.hasScanPermission(this);
+            boolean retry = granted && pendingWifiNearbyPermission;
+            pendingWifiNearbyPermission = false;
+            Toast.makeText(this, granted
+                    ? "已授权，可检测周边 Wi-Fi（不必连接）"
+                    : "未授权，附近 Wi-Fi 判定不会生效", Toast.LENGTH_LONG).show();
+            if (granted && service != null) {
+                service.setWifiNearbyEnabled(new VehicleIdentityStore(this).isWifiNearbyPauseEnabled());
+            }
+            refreshUi();
+            if (retry) {
+                handler.postDelayed(this::addCurrentNearbyWifi, 350L);
+            }
         } else if (requestCode == REQUEST_RANGING_PERMISSION) {
             if (hasRangingPermission()) {
                 toggleRanging();
@@ -3734,6 +3826,246 @@ public class MainActivity extends Activity {
         wifiPauseStatusView.setText(detail.toString());
         wifiPauseAddButton.setEnabled(hasWifiState);
         wifiPauseManageButton.setEnabled(hasWifiState);
+    }
+
+    /**
+     * 附近判定前置检查：权限、系统定位与 Wi-Fi 开关。
+     *
+     * 与「读取 SSID」不同，Android 13+ 只需 NEARBY_WIFI_DEVICES，且不再要求系统定位；
+     * 低版本仍必须精确定位权限 + 定位开启，否则系统直接返回空列表。
+     */
+    private boolean ensureWifiNearbyReady() {
+        if (!WifiNearbyScanner.hasScanPermission(this)) {
+            pendingWifiNearbyPermission = true;
+            Toast.makeText(this, "请授予“附近的 Wi-Fi 设备”权限，才能检测周边指定 Wi-Fi",
+                    Toast.LENGTH_LONG).show();
+            String[] missing = WifiNearbyScanner.missingPermissions(this);
+            if (missing.length > 0) {
+                requestPermissions(missing, REQUEST_WIFI_NEARBY_PERMISSION);
+            }
+            return false;
+        }
+        if (WifiNearbyScanner.needsLocationEnabled(this)
+                && !WifiSsidReader.isLocationEnabled(this)) {
+            Toast.makeText(this, "系统定位已关闭，系统不会提供周边 Wi-Fi 列表；请先打开定位",
+                    Toast.LENGTH_LONG).show();
+            openLocationSettingsQuietly();
+            return false;
+        }
+        return true;
+    }
+
+    /** 部分 ROM 没有定位设置入口，打开失败时保留上面的 Toast 说明即可。 */
+    private void openLocationSettingsQuietly() {
+        try {
+            startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 把当前已连接网络加入「附近」名单；连接只是最方便的取样方式，名单本身不要求连接。 */
+    private void addCurrentNearbyWifi() {
+        if (!ensureWifiNearbyReady()) return;
+        WifiSsidReader.Result result = WifiSsidReader.read(this);
+        if (!result.ok()) {
+            handleWifiSsidFailure(result);
+            return;
+        }
+        String current = result.ssid;
+        VehicleIdentityStore store = new VehicleIdentityStore(this);
+        List<String> list = store.getWifiNearbySsids();
+        boolean added = !list.contains(current);
+        if (added) {
+            list.add(current);
+            store.setWifiNearbySsids(list);
+            if (service != null) service.setWifiNearbySsids(list);
+        }
+        // 同时记录当前 BSSID，减少楼上/隔壁同名 AP 的误判机会。
+        WifiNearbyScanner.Result scanned = WifiNearbyScanner.read(this);
+        List<String> bssids = store.getWifiNearbyBssids();
+        int addedBssid = 0;
+        if (scanned.ok()) {
+            for (WifiNearbyPresence.Observation observation : scanned.observations) {
+                if (!current.equals(observation.ssid)) continue;
+                if (observation.bssid.isEmpty() || bssids.contains(observation.bssid)) continue;
+                bssids.add(observation.bssid);
+                addedBssid++;
+            }
+            if (addedBssid > 0) {
+                store.setWifiNearbyBssids(bssids);
+                if (service != null) service.setWifiNearbyBssids(bssids);
+            }
+        }
+        Toast.makeText(this, added
+                ? ("已加入附近名单：" + current + (addedBssid > 0
+                ? "（含 " + addedBssid + " 个 BSSID）" : ""))
+                : ("附近名单中已有：" + current), Toast.LENGTH_SHORT).show();
+        refreshUi();
+    }
+
+    /** 管理「附近存在」名单：多选 SSID，并可选择是否限定 BSSID。 */
+    private void showWifiNearbyListDialog() {
+        VehicleIdentityStore store = new VehicleIdentityStore(this);
+        List<String> configured = store.getWifiNearbySsids();
+        List<String> configuredBssids = store.getWifiNearbyBssids();
+        WifiNearbyScanner.Result scanned = WifiNearbyScanner.hasScanPermission(this)
+                ? WifiNearbyScanner.read(this) : null;
+        List<WifiNearbyPresence.Observation> observations = scanned != null
+                ? scanned.observations
+                : java.util.Collections.<WifiNearbyPresence.Observation>emptyList();
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(6), dp(20), dp(2));
+        content.addView(text("勾选后，周边出现这些 Wi-Fi 时即暂停蓝牙扫描，无需连接。"
+                        + "取消勾选保存后从名单移除。",
+                12, COLOR_MUTED, Typeface.NORMAL));
+
+        LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+        content.addView(listContainer);
+        Map<String, CheckBox> boxes = new LinkedHashMap<>();
+        for (String ssid : configured) addWifiCheckBox(listContainer, boxes, ssid, true);
+        // 周边实测到的网络作为候选，默认不勾选，避免仅查看时被静默加入。
+        for (WifiNearbyPresence.Observation observation : observations) {
+            if (observation.ssid.isEmpty() || boxes.containsKey(observation.ssid)) continue;
+            addWifiCheckBox(listContainer, boxes, observation.ssid, false);
+        }
+        if (boxes.isEmpty()) {
+            listContainer.addView(text("当前名单为空，周边也暂未扫描到 Wi-Fi。可在下方手动输入公司 Wi-Fi 名称。",
+                    12, COLOR_MUTED, Typeface.NORMAL));
+        }
+
+        CheckBox strictBssid = new CheckBox(this);
+        strictBssid.setText("只认已记录的 BSSID（更严格，避免隔壁同名网络）");
+        strictBssid.setTextColor(COLOR_TEXT);
+        strictBssid.setTextSize(13);
+        strictBssid.setChecked(!configuredBssids.isEmpty());
+        LinearLayout.LayoutParams strictLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        strictLp.topMargin = dp(12);
+        content.addView(strictBssid, strictLp);
+        content.addView(text("已记录 BSSID：" + configuredBssids.size() + " 个"
+                        + (configuredBssids.isEmpty() ? "" : "\n" + String.join("\n", configuredBssids)),
+                11, COLOR_MUTED, Typeface.NORMAL));
+
+        EditText input = new EditText(this);
+        input.setHint("手动输入 Wi-Fi 名称（区分大小写）");
+        input.setSingleLine(true);
+        input.setTextColor(COLOR_TEXT);
+        input.setHintTextColor(COLOR_MUTED);
+        Button addButton = outlinedButton("添加");
+        LinearLayout addRow = new LinearLayout(this);
+        addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams addInputLp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams addBtnLp = new LinearLayout.LayoutParams(dp(88), dp(46));
+        addBtnLp.leftMargin = dp(8);
+        addRow.addView(input, addInputLp);
+        addRow.addView(addButton, addBtnLp);
+        LinearLayout.LayoutParams addRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        addRowLp.topMargin = dp(10);
+        content.addView(addRow, addRowLp);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("附近的 Wi-Fi 名单")
+                .setView(content)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null)
+                .create();
+        addButton.setOnClickListener(v -> {
+            String value = WifiPausePolicy.normalizeSsid(input.getText().toString());
+            if (value.isEmpty()) {
+                Toast.makeText(this, "请输入有效的 Wi-Fi 名称", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (boxes.containsKey(value)) {
+                boxes.get(value).setChecked(true);
+                Toast.makeText(this, "名单中已有：" + value, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            addWifiCheckBox(listContainer, boxes, value, true);
+            input.setText("");
+        });
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    List<String> selected = new ArrayList<>();
+                    for (Map.Entry<String, CheckBox> entry : boxes.entrySet()) {
+                        if (entry.getValue().isChecked()) selected.add(entry.getKey());
+                    }
+                    store.setWifiNearbySsids(selected);
+                    if (!strictBssid.isChecked()) {
+                        // 关闭严格模式时清空白名单，回到纯 SSID 判定。
+                        store.setWifiNearbyBssids(new ArrayList<>());
+                        if (service != null) service.setWifiNearbyBssids(new ArrayList<>());
+                    }
+                    if (service != null) service.setWifiNearbySsids(selected);
+                    Toast.makeText(this, "已保存附近名单：" + selected.size() + " 个网络",
+                            Toast.LENGTH_SHORT).show();
+                    dialog.dismiss();
+                    refreshUi();
+                }));
+        dialog.show();
+    }
+
+    /** 刷新「附近存在」通道的状态行，并把真实扫描状态一并写出来。 */
+    private void refreshWifiNearbyUi(PassiveKeyService.Status status) {
+        if (wifiNearbySwitch == null || wifiNearbyStatusView == null) return;
+        VehicleIdentityStore store = new VehicleIdentityStore(this);
+        boolean enabled = status != null ? status.wifiNearbyEnabled : store.isWifiNearbyPauseEnabled();
+        int ssidCount = status != null ? status.wifiNearbySsidCount : store.getWifiNearbySsids().size();
+        int bssidCount = status != null ? status.wifiNearbyBssidCount : store.getWifiNearbyBssids().size();
+        boolean hit = status != null && status.wifiNearbyHit;
+        int rssi = status != null ? status.wifiNearbyRssi : -127;
+        boolean byNearby = status != null && status.wifiPausedByNearby;
+        boolean hasPermission = WifiNearbyScanner.hasScanPermission(this);
+        boolean locationRequired = WifiNearbyScanner.needsLocationEnabled(this);
+        boolean locationOn = WifiSsidReader.isLocationEnabled(this);
+
+        StringBuilder detail = new StringBuilder();
+        detail.append("名单：").append(ssidCount).append(" 个")
+                .append(bssidCount > 0 ? "（BSSID " + bssidCount + " 个）" : "（仅按名称）");
+        if (!enabled) {
+            detail.append(" · 已关闭");
+        } else if (byNearby) {
+            detail.append(" · 已因附近网络暂停连续扫描");
+        } else if (hit) {
+            detail.append(" · 周边已发现名单内网络，正在累计确认");
+        } else {
+            detail.append(" · 监听中");
+        }
+        if (enabled && hit && rssi > -127) detail.append("\n命中信号：").append(rssi).append(" dBm");
+        String nearbyStatusName = status != null ? status.wifiNearbyStatus : "";
+        if (!nearbyStatusName.isEmpty()) {
+            detail.append("\n周边采样：").append(nearbyStatusLabel(nearbyStatusName));
+        }
+        detail.append("\n蓝牙扫描：").append(scanStateText(status));
+        if (!hasPermission) {
+            detail.append("\n需要“附近的 Wi-Fi 设备”权限；点按钮会先申请。");
+        } else if (locationRequired && !locationOn) {
+            detail.append("\n系统定位已关闭，低版本 Android 不会返回周边 Wi-Fi 列表。");
+        }
+        detail.append("\n该判定为尽力而为，同名 AP 与系统缓存都可能影响结果。");
+        wifiNearbyStatusView.setText(detail.toString());
+        wifiNearbyAddButton.setEnabled(hasPermission || status == null);
+        wifiNearbyManageButton.setEnabled(hasPermission);
+    }
+
+    /** 采样状态名转成中文，避免界面直接暴露枚举。 */
+    private static String nearbyStatusLabel(String name) {
+        if (name == null || name.isEmpty()) return "尚未采样";
+        switch (name) {
+            case "OK": return "已读取周边列表";
+            case "EMPTY": return "周边暂未扫到 Wi-Fi";
+            case "NO_WIFI_SERVICE": return "系统无 Wi-Fi 服务";
+            case "WIFI_DISABLED": return "系统 Wi-Fi 已关闭";
+            case "NO_PERMISSION": return "缺少 Wi-Fi 权限";
+            case "LOCATION_DISABLED": return "系统定位已关闭";
+            case "SECURITY_EXCEPTION": return "系统拒绝读取";
+            default: return "读取失败";
+        }
     }
 
     /** 重学先检查两类权限，缺失时给出实际入口，避免清空后看起来毫无反应。 */

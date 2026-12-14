@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.luca.geelykeyradar"
-    android:versionCode="638"
-    android:versionName="4.6.38-min">
+    android:versionCode="639"
+    android:versionName="4.6.39-min">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -39,6 +40,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <!-- 读取当前连接 Wi-Fi 的 SSID；缺失时 getConnectionInfo() 会抛 SecurityException。 -->
+    <!-- 读取周边 Wi-Fi 列表判定「是否在公司」；不连接、不保存、不上传。 -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="tiramisu" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

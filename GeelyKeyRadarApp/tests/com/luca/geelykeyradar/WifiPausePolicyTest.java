@@ -14,6 +14,8 @@ public final class WifiPausePolicyTest {
         probeCadenceMatchesScreenState();
         transientSsidFailuresKeepPause();
         chargingDoesNotAffectScanPause();
+        vehicleQuietGateBlocksNearbyMisjudgement();
+        nearbyProbeIsSlowerThanConnectedProbe();
         System.out.println("WifiPausePolicyTest passed");
     }
 
@@ -165,6 +167,49 @@ public final class WifiPausePolicyTest {
         check(WifiPausePolicy.shouldPauseScan(true, true, ssids, "Home",
                         false, false, false, false, now - 500_000L, matchedSince, now),
                 "长时间无车辆信号时仍应允许暂停");
+    }
+
+    /** 同名 AP 误判不能掩盖「车就在旁边」：近期见过本车时必须拒绝进入暂停。 */
+    private static void vehicleQuietGateBlocksNearbyMisjudgement() {
+        long now = 15_000_000L;
+        check(WifiPausePolicy.isVehicleQuietEnough(0L, now),
+                "从未见过本车时应视为安静（公司场景）");
+        check(!WifiPausePolicy.isVehicleQuietEnough(now - 5_000L, now),
+                "5 秒前刚看到本车，绝不能停扫");
+        check(!WifiPausePolicy.isVehicleQuietEnough(
+                        now - WifiPausePolicy.VEHICLE_QUIET_BEFORE_PAUSE_MS + 1L, now),
+                "未满安静门限不能停扫");
+        check(WifiPausePolicy.isVehicleQuietEnough(
+                        now - WifiPausePolicy.VEHICLE_QUIET_BEFORE_PAUSE_MS, now),
+                "满安静门限后允许停扫");
+        // 时间回拨（系统时间/单调时钟异常）时应保守拒绝，而不是错误地停扫。
+        check(!WifiPausePolicy.isVehicleQuietEnough(now + 10_000L, now),
+                "时间回拨时必须保守拒绝停扫");
+    }
+
+    /** 附近通道允许更慢的探测节奏，已连接通道保持原节奏。 */
+    private static void nearbyProbeIsSlowerThanConnectedProbe() {
+        check(WifiPausePolicy.probeIntervalMs(true, true)
+                        == WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_ON_MS,
+                "附近通道亮屏探测间隔应为 60 秒");
+        check(WifiPausePolicy.probeIntervalMs(false, true)
+                        == WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS,
+                "附近通道息屏探测间隔应为 120 秒");
+        check(WifiPausePolicy.probeIntervalMs(true, false)
+                        == WifiPausePolicy.PROBE_INTERVAL_SCREEN_ON_MS,
+                "已连接通道仍用 15 秒");
+        check(WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS
+                        > WifiPausePolicy.PROBE_INTERVAL_SCREEN_OFF_MS,
+                "附近通道应比已连接通道更省电");
+        long now = 17_000_000L;
+        check(!WifiPausePolicy.shouldProbe(true, now - 30_000L, now, false, false, true),
+                "附近通道 30 秒时不应探测");
+        check(WifiPausePolicy.shouldProbe(true,
+                        now - WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS,
+                        now, false, false, true),
+                "附近通道到达间隔后应探测");
+        check(WifiPausePolicy.shouldProbe(true, now - 1_000L, now, false, true, true),
+                "亮屏/解锁仍可强制提前探测");
     }
 
     private static void check(boolean condition, String message) {

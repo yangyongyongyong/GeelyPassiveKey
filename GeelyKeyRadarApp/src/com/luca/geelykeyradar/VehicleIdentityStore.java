@@ -45,6 +45,9 @@ final class VehicleIdentityStore {
     private static final String KEY_POWER_SAVE_ENABLED = "power_save_mode_enabled";
     private static final String KEY_WIFI_PAUSE_ENABLED = "wifi_pause_scan_enabled";
     private static final String KEY_WIFI_PAUSE_SSIDS = "wifi_pause_scan_ssids";
+    private static final String KEY_WIFI_NEARBY_ENABLED = "wifi_nearby_pause_enabled";
+    private static final String KEY_WIFI_NEARBY_SSIDS = "wifi_nearby_pause_ssids";
+    private static final String KEY_WIFI_NEARBY_BSSIDS = "wifi_nearby_pause_bssids";
     private static final String KEY_UNLOCK_ON_OFFICIAL_CONNECT = "unlock_on_official_connect";
     private static final String KEY_SCAN_STABILITY_MODE = "scan_stability_mode";
     private static final String KEY_TRY_2M_PHY = "try_2m_phy";
@@ -465,6 +468,42 @@ final class VehicleIdentityStore {
         Set<String> normalized = new LinkedHashSet<>(WifiPausePolicy.sanitizeSsidList(ssids));
         // SharedPreferences 会把返回的 Set 实例共享给调用方，写入时始终创建新副本。
         prefs.edit().putStringSet(KEY_WIFI_PAUSE_SSIDS, new LinkedHashSet<>(normalized)).apply();
+    }
+
+    /**
+     * 「附近有指定 Wi-Fi 时暂停扫描」默认关闭。
+     *
+     * 与「已连接指定 Wi-Fi」是两条独立通道：本项只看周边扫描缓存里是否出现该网络，
+     * 不要求连接，用于「公司有固定 SSID 但不想连」的场景。
+     */
+    boolean isWifiNearbyPauseEnabled() {
+        return prefs.getBoolean(KEY_WIFI_NEARBY_ENABLED, false);
+    }
+
+    void setWifiNearbyPauseEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_WIFI_NEARBY_ENABLED, enabled).apply();
+    }
+
+    /** 附近判定使用的 SSID 名单。 */
+    List<String> getWifiNearbySsids() {
+        Set<String> stored = prefs.getStringSet(KEY_WIFI_NEARBY_SSIDS, null);
+        return WifiPausePolicy.sanitizeSsidList(stored);
+    }
+
+    void setWifiNearbySsids(Collection<String> ssids) {
+        Set<String> normalized = new LinkedHashSet<>(WifiPausePolicy.sanitizeSsidList(ssids));
+        prefs.edit().putStringSet(KEY_WIFI_NEARBY_SSIDS, new LinkedHashSet<>(normalized)).apply();
+    }
+
+    /** 可选的 BSSID 白名单；配置后必须同时命中，用于排除隔壁同名 AP。 */
+    List<String> getWifiNearbyBssids() {
+        Set<String> stored = prefs.getStringSet(KEY_WIFI_NEARBY_BSSIDS, null);
+        return new ArrayList<>(WifiNearbyPresence.sanitizeBssids(stored));
+    }
+
+    void setWifiNearbyBssids(Collection<String> bssids) {
+        Set<String> normalized = WifiNearbyPresence.sanitizeBssids(bssids);
+        prefs.edit().putStringSet(KEY_WIFI_NEARBY_BSSIDS, new LinkedHashSet<>(normalized)).apply();
     }
 
     /** 官方小组件备用控制默认关闭，必须由用户在设置页显式启用。 */

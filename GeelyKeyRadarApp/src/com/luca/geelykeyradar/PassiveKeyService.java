@@ -166,6 +166,23 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private volatile long wifiSsidMissingSinceMs = 0L;
     /** 最近一次 SSID 读取结果分类，写入日志与界面便于定位。 */
     private volatile WifiSsidStatus lastWifiSsidStatus = WifiSsidStatus.OK;
+
+    // ===== 「附近存在指定 Wi-Fi」通道（不要求连接）=====
+    private volatile boolean wifiNearbyEnabled = false;
+    private volatile List<String> wifiNearbySsids = new ArrayList<>();
+    private volatile List<String> wifiNearbyBssids = new ArrayList<>();
+    /** 最近一次采样是否命中名单内网络。 */
+    private volatile boolean wifiNearbyHit = false;
+    /** 连续命中的起点；未命中时为 0。 */
+    private volatile long wifiNearbyHitSinceMs = 0L;
+    /** 最近一次命中的时刻，用于丢失宽限。 */
+    private volatile long wifiNearbyLastSeenMs = 0L;
+    private long lastWifiNearbySampleAtMs = 0L;
+    private volatile int wifiNearbyRssi = -127;
+    private volatile WifiNearbyScanner.Status lastWifiNearbyStatus = WifiNearbyScanner.Status.EMPTY;
+    /** 该通道是否单独构成暂停原因；仅在日志与界面区分两条通道。 */
+    private volatile boolean wifiPausedByNearby = false;
+    private volatile boolean wifiPausedByConnected = false;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiNetworkCallback;
     private volatile boolean unlockOnOfficialConnect = false;
@@ -356,6 +373,19 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public String wifiSsidStatus = "";
         /** 连续读取 SSID 失败已持续毫秒数；未失败为 -1。 */
         public long wifiSsidMissingMs = -1L;
+        /** 「附近存在指定 Wi-Fi」通道开关。 */
+        public boolean wifiNearbyEnabled;
+        /** 最近一次采样是否在周边发现名单内网络。 */
+        public boolean wifiNearbyHit;
+        public int wifiNearbyRssi = -127;
+        public int wifiNearbySsidCount;
+        public int wifiNearbyBssidCount;
+        /** 最近一次周边采样结果分类名。 */
+        public String wifiNearbyStatus = "";
+        /** 当前暂停是否由「附近存在」通道触发。 */
+        public boolean wifiPausedByNearby;
+        /** 当前暂停是否由「已连接」通道触发。 */
+        public boolean wifiPausedByConnected;
         public boolean wifiSsidPermission;
         public String scanPowerMode = "LOW_LATENCY";
         public String scanMatchMode = "AGGRESSIVE";
@@ -486,6 +516,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         powerSaveEnabled = identityStore.isPowerSaveEnabled();
         wifiPauseEnabled = identityStore.isWifiPauseEnabled();
         wifiPauseSsids = identityStore.getWifiPauseSsids();
+        wifiNearbyEnabled = identityStore.isWifiNearbyPauseEnabled();
+        wifiNearbySsids = identityStore.getWifiNearbySsids();
+        wifiNearbyBssids = identityStore.getWifiNearbyBssids();
         unlockOnOfficialConnect = identityStore.isUnlockOnOfficialConnectEnabled();
         try2mPhy = identityStore.isTry2mPhyEnabled();
         autoUnlock = identityStore.isAutoUnlockEnabled();
@@ -662,6 +695,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.wifiSsidStatus = lastWifiSsidStatus == null ? "" : lastWifiSsidStatus.name();
         status.wifiSsidMissingMs = wifiSsidMissingSinceMs <= 0L
                 ? -1L : Math.max(0L, now - wifiSsidMissingSinceMs);
+        status.wifiNearbyEnabled = wifiNearbyEnabled;
+        status.wifiNearbyHit = wifiNearbyHit;
+        status.wifiNearbyRssi = wifiNearbyRssi;
+        status.wifiNearbySsidCount = wifiNearbySsids == null ? 0 : wifiNearbySsids.size();
+        status.wifiNearbyBssidCount = wifiNearbyBssids == null ? 0 : wifiNearbyBssids.size();
+        status.wifiNearbyStatus = lastWifiNearbyStatus == null ? "" : lastWifiNearbyStatus.name();
+        status.wifiPausedByNearby = wifiPausedByNearby;
+        status.wifiPausedByConnected = wifiPausedByConnected;
         status.wifiSsidPermission = WifiSsidReader.hasSsidPermission(this);
         status.scanPowerMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
                 ? "BALANCED" : "LOW_LATENCY";
@@ -1248,6 +1289,80 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         updateNotificationIfNeeded(true);
     }
 
+    /** 「附近存在指定 Wi-Fi 时暂停扫描」总开关；与已连接通道相互独立。 */
+    public void setWifiNearbyEnabled(boolean enabled) {
+        wifiNearbyEnabled = enabled;
+        identityStore.setWifiNearbyPauseEnabled(enabled);
+        lastWifiNearbySampleAtMs = 0L;
+        if (!enabled) {
+            wifiNearbyHit = false;
+            wifiNearbyHitSinceMs = 0L;
+            wifiNearbyLastSeenMs = 0L;
+            wifiNearbyRssi = -127;
+        }
+        long now = SystemClock.elapsedRealtime();
+        boolean paused = refreshWifiPauseState(now);
+        if (paused && isScanning) {
+            stopBleScan();
+        } else if (!paused && serviceEnabled && !isScanning) {
+            handler.removeCallbacks(restartScanRunnable);
+            nextScanRetryAtMs = 0L;
+            startBleScan();
+        }
+        DiagnosticLog.event("Power", "WIFI_NEARBY_SET", "enabled=" + enabled
+                + " paused=" + paused + " list=" + (wifiNearbySsids == null ? 0 : wifiNearbySsids.size()));
+        appendLog("附近 Wi-Fi 省电: " + (enabled
+                ? "开（检测到名单内 Wi-Fi 时暂停扫描，不必连接）"
+                : "关（不再按周边网络暂停）"));
+        updateNotificationIfNeeded(true);
+    }
+
+    /** 更新「附近存在」名单；名单变化后重新累计连续命中观察期。 */
+    public void setWifiNearbySsids(Collection<String> ssids) {
+        wifiNearbySsids = WifiPausePolicy.sanitizeSsidList(ssids);
+        identityStore.setWifiNearbySsids(wifiNearbySsids);
+        lastWifiNearbySampleAtMs = 0L;
+        wifiNearbyHit = false;
+        wifiNearbyHitSinceMs = 0L;
+        long now = SystemClock.elapsedRealtime();
+        boolean paused = refreshWifiPauseState(now);
+        if (!paused && serviceEnabled && !isScanning) {
+            handler.removeCallbacks(restartScanRunnable);
+            nextScanRetryAtMs = 0L;
+            startBleScan();
+        }
+        DiagnosticLog.event("Power", "WIFI_NEARBY_LIST_SET", "count=" + wifiNearbySsids.size()
+                + " bssid=" + (wifiNearbyBssids == null ? 0 : wifiNearbyBssids.size())
+                + " paused=" + paused);
+        appendLog("附近 Wi-Fi 名单已更新: " + wifiNearbySsids.size() + " 个网络");
+        updateNotificationIfNeeded(true);
+    }
+
+    /** 更新可选 BSSID 白名单，用于排除隔壁同名 AP。 */
+    public void setWifiNearbyBssids(Collection<String> bssids) {
+        wifiNearbyBssids = new ArrayList<>(WifiNearbyPresence.sanitizeBssids(bssids));
+        identityStore.setWifiNearbyBssids(wifiNearbyBssids);
+        lastWifiNearbySampleAtMs = 0L;
+        wifiNearbyHit = false;
+        wifiNearbyHitSinceMs = 0L;
+        long now = SystemClock.elapsedRealtime();
+        refreshWifiPauseState(now);
+        DiagnosticLog.event("Power", "WIFI_NEARBY_BSSID_SET", "count=" + wifiNearbyBssids.size());
+        updateNotificationIfNeeded(true);
+    }
+
+    public List<String> getWifiNearbySsids() {
+        return new ArrayList<>(wifiNearbySsids);
+    }
+
+    public List<String> getWifiNearbyBssids() {
+        return new ArrayList<>(wifiNearbyBssids);
+    }
+
+    public boolean isWifiNearbyEnabled() {
+        return wifiNearbyEnabled;
+    }
+
     public List<String> getWifiPauseSsids() {
         return new ArrayList<>(wifiPauseSsids);
     }
@@ -1334,16 +1449,19 @@ public class PassiveKeyService extends Service implements SensorEventListener {
      * @return 当前是否应暂停 BLE 扫描
      */
     private boolean refreshWifiPauseState(long now) {
-        if (!wifiPauseEnabled || !serviceEnabled || !running) {
+        if ((!wifiPauseEnabled && !wifiNearbyEnabled) || !serviceEnabled || !running) {
             wifiPaused = false;
+            wifiPausedByConnected = false;
+            wifiPausedByNearby = false;
             wifiMatchedSinceMs = 0L;
             wifiProbeUntilMs = 0L;
             currentWifiSsid = "";
             return false;
         }
-        boolean sampleDue = wifiSampleDirty || lastWifiSampleAtMs == 0L
+        // ===== 通道 1：已连接指定 Wi-Fi =====
+        boolean sampleDue = wifiPauseEnabled && (wifiSampleDirty || lastWifiSampleAtMs == 0L
                 || now < lastWifiSampleAtMs
-                || (now - lastWifiSampleAtMs) >= WifiPausePolicy.SSID_SAMPLE_INTERVAL_MS;
+                || (now - lastWifiSampleAtMs) >= WifiPausePolicy.SSID_SAMPLE_INTERVAL_MS);
         if (sampleDue) {
             wifiSampleDirty = false;
             lastWifiSampleAtMs = now;
@@ -1372,24 +1490,46 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 }
             }
         }
+        // ===== 通道 2：附近存在指定 Wi-Fi（不要求连接）=====
+        refreshWifiNearbyState(now);
+
         long lastVehicleActivityAtMs = Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs);
+        boolean vehicleBusy = geelyConnected || gattConnected
+                || pendingControl.getAction() != PassiveKeyLogic.Action.NONE
+                || !wakeGate.activeAddress().isEmpty();
         // 兼容原始抓包与广播周期测试都依赖连续扫描，暂停逻辑不得打断它们；结束后再重新判定。
-        boolean pause = compatibilityCaptureSession == null && !broadcastPeriodProbe.isActive()
-                && WifiPausePolicy.shouldPauseScan(
+        boolean blockedByTask = compatibilityCaptureSession != null || broadcastPeriodProbe.isActive();
+        boolean pauseByConnected = !blockedByTask && WifiPausePolicy.shouldPauseScan(
                 wifiPauseEnabled, serviceEnabled, wifiPauseSsids, currentWifiSsid,
                 geelyConnected, gattConnected,
                 pendingControl.getAction() != PassiveKeyLogic.Action.NONE,
                 !wakeGate.activeAddress().isEmpty(),
                 lastVehicleActivityAtMs, wifiMatchedSinceMs, now);
+        // 附近判定同样要求「车辆不忙」：官方连接、GATT、待发车控、正在唤醒时绝不因离家/离公司而停扫。
+        // 另外复用「车辆安静」门限：在公司本来就没有车，这条自然满足；而在车旁（刚看到本车广播
+        // 90 秒内）会阻止进入暂停，防止同名 AP 误判把真正的靠近解锁挡掉。
+        boolean vehicleQuiet = WifiPausePolicy.isVehicleQuietEnough(
+                lastVehicleActivityAtMs, now);
+        boolean pauseByNearby = !blockedByTask && !vehicleBusy && vehicleQuiet
+                && WifiNearbyPresence.shouldPauseScan(wifiNearbyEnabled, serviceEnabled,
+                wifiNearbyHit, wifiNearbyHitSinceMs, wifiNearbyLastSeenMs, now);
+        wifiPausedByConnected = pauseByConnected;
+        wifiPausedByNearby = pauseByNearby && !pauseByConnected;
+        boolean pause = pauseByConnected || pauseByNearby;
         if (pause != wifiPaused) {
             wifiPaused = pause;
             if (!pause) {
                 wifiProbeUntilMs = 0L;
             }
             DiagnosticLog.event("Power", pause ? "WIFI_PAUSE_ENTER" : "WIFI_PAUSE_EXIT",
-                    "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
+                    "by_connected=" + pauseByConnected + " by_nearby=" + pauseByNearby
+                            + " ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
                             + " ssid_status=" + lastWifiSsidStatus
                             + " missing_ms=" + age(now, wifiSsidMissingSinceMs)
+                            + " nearby_hit=" + wifiNearbyHit
+                            + " nearby_rssi=" + wifiNearbyRssi
+                            + " nearby_status=" + lastWifiNearbyStatus
+                            + " nearby_seen_ms=" + age(now, wifiNearbyLastSeenMs)
                             + " list=" + (wifiPauseSsids == null ? 0 : wifiPauseSsids.size())
                             + " vehicle_age_ms=" + age(now, lastVehicleActivityAtMs)
                             + " official=" + geelyConnected + " gatt=" + gattConnected
@@ -1403,6 +1543,54 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             }
         }
         return wifiPaused;
+    }
+
+    /**
+     * 采样「附近是否存在指定 Wi-Fi」，更新命中状态。
+     *
+     * 只读系统扫描缓存，绝不主动 startScan：后台主动扫描会被系统限频拒绝，而缓存已由
+     * 定位服务与其它应用持续刷新，对分钟级的地点判定足够。采样间隔 30 秒，避免无谓唤醒。
+     */
+    private void refreshWifiNearbyState(long now) {
+        if (!wifiNearbyEnabled || !serviceEnabled) {
+            wifiNearbyHit = false;
+            wifiNearbyHitSinceMs = 0L;
+            wifiNearbyLastSeenMs = 0L;
+            wifiNearbyRssi = -127;
+            return;
+        }
+        if (!WifiNearbyPresence.isSampleDue(lastWifiNearbySampleAtMs, now)) return;
+        lastWifiNearbySampleAtMs = now;
+        WifiNearbyScanner.Result result = WifiNearbyScanner.read(this);
+        lastWifiNearbyStatus = result.status;
+        if (!result.ok()) {
+            // 读取失败（缺权限/定位关闭/Wi-Fi 关闭）不改变已有命中，交给丢失宽限决定何时退出。
+            DiagnosticLog.detail("Power", "WIFI_NEARBY_SAMPLE", "status=" + result.status
+                    + " hit=" + wifiNearbyHit + " list=" + wifiNearbySsids.size());
+            return;
+        }
+        WifiNearbyPresence.Match match =
+                WifiNearbyPresence.find(result.observations, wifiNearbySsids, wifiNearbyBssids);
+        if (match.matched) {
+            wifiNearbyRssi = match.strongestRssi;
+            wifiNearbyLastSeenMs = now;
+            if (!wifiNearbyHit) {
+                wifiNearbyHit = true;
+                wifiNearbyHitSinceMs = now;
+            }
+        } else if (wifiNearbyHit) {
+            // 单位时间没扫到不代表离开：保留 hit 直到超过丢失宽限。
+            wifiNearbyHit = false;
+            wifiNearbyHitSinceMs = 0L;
+        }
+        DiagnosticLog.detail("Power", "WIFI_NEARBY_SAMPLE",
+                "status=" + result.status
+                        + " scanned=" + result.observations.size()
+                        + " hit=" + match.matched
+                        + " count=" + match.count
+                        + " rssi=" + match.strongestRssi
+                        + " list=" + wifiNearbySsids.size()
+                        + " bssid_list=" + wifiNearbyBssids.size());
     }
 
     /** 暂停窗口内（两次短探测之间）禁止启动任何 BLE 扫描。 */
@@ -4873,7 +5061,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     if (!isScanning) startBleScan();
                 } else {
                     if (isScanning) stopBleScan();
-                    if (WifiPausePolicy.shouldProbe(true, lastWifiProbeAtMs, now, screenOn, false)) {
+                    if (WifiPausePolicy.shouldProbe(true, lastWifiProbeAtMs, now, screenOn,
+                            false, wifiPausedByNearby)) {
                         lastWifiProbeAtMs = now;
                         wifiProbeUntilMs = now + WifiPausePolicy.PROBE_DURATION_MS;
                         if (lastWifiProbeLogAtMs == 0L
@@ -4882,7 +5071,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                             lastWifiProbeLogAtMs = now;
                             DiagnosticLog.detail("Power", "WIFI_PAUSE_PROBE_CYCLE",
                                     "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
-                                            + " interval_ms=" + WifiPausePolicy.probeIntervalMs(screenOn)
+                                            + " interval_ms=" + WifiPausePolicy.probeIntervalMs(
+                                            screenOn, wifiPausedByNearby)
+                                            + " by_nearby=" + wifiPausedByNearby
                                             + " screen_on=" + screenOn
                                             + " vehicle_age_ms=" + age(now,
                                             Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs)));
@@ -5036,7 +5227,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             if (wifiPaused) {
                 // 不在锁屏可见的常驻通知里暴露家庭/公司 Wi-Fi 名称。
                 // 整个暂停期间保持同一句，避免每 15~30 秒在“暂停/探测”之间反复跳文案。
-                text = "Wi-Fi 驻留省电 · 连续扫描已暂停 · 每 15~30 秒短探测";
+                text = wifiPausedByNearby
+                        ? "附近有指定 Wi-Fi · 连续扫描已暂停 · 每 15~30 秒短探测"
+                        : "Wi-Fi 驻留省电 · 连续扫描已暂停 · 每 15~30 秒短探测";
             } else if (isChargingBlocked()) {
                 // 插线禁控只禁止解闭锁，从不影响 BLE 扫描；写明“仍在扫描”避免两条策略被当成冲突。
                 text = "插线禁控解闭锁 · 蓝牙仍在扫描";

@@ -25,6 +25,14 @@ final class WifiPausePolicy {
     static final long PROBE_INTERVAL_SCREEN_ON_MS = 15_000L;
     /** 息屏时保持 30 秒一次的短探测，兼顾省电与走近车辆的可发现性。 */
     static final long PROBE_INTERVAL_SCREEN_OFF_MS = 30_000L;
+    /**
+     * 「附近有指定 Wi-Fi」通道的探测间隔。
+     *
+     * 该通道判定的是「人在公司/家里，车不可能在附近」，误判代价是短暂漏检，
+     * 因此探测可以明显放慢，进一步省电；一旦官方连接、GATT、待发车控出现会立即恢复全速。
+     */
+    static final long NEARBY_PROBE_INTERVAL_SCREEN_ON_MS = 60_000L;
+    static final long NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS = 120_000L;
     /** 当前 Wi-Fi 名称最多每 10 秒重读一次；网络回调会立即触发刷新。 */
     static final long SSID_SAMPLE_INTERVAL_MS = 10_000L;
     /** 系统临时隐藏名称（脱敏/定位抖动/权限异常）时，最多再保留暂停 2 分钟。 */
@@ -125,8 +133,35 @@ final class WifiPausePolicy {
         return nowMs - missingSinceMs >= grace;
     }
 
+    /**
+     * 距最近一次本车信号是否已足够久。
+     *
+     * 两条暂停通道共用：达成后才允许停扫，保证「刚看到本车」时绝不进入暂停，
+     * 避免同名 AP 误判把真正的靠近解锁挡掉。从未见过本车（&lt;=0）视为满足。
+     */
+    static boolean isVehicleQuietEnough(long lastVehicleActivityAtMs, long nowMs) {
+        if (lastVehicleActivityAtMs <= 0L) return true;
+        return nowMs >= lastVehicleActivityAtMs
+                && nowMs - lastVehicleActivityAtMs >= VEHICLE_QUIET_BEFORE_PAUSE_MS;
+    }
+
     static long probeIntervalMs(boolean screenOn) {
         return screenOn ? PROBE_INTERVAL_SCREEN_ON_MS : PROBE_INTERVAL_SCREEN_OFF_MS;
+    }
+
+    /** 暂停原因不同，探测节奏不同：附近判定允许更慢，连上已知网络保持原节奏。 */
+    static long probeIntervalMs(boolean screenOn, boolean byNearby) {
+        if (!byNearby) return probeIntervalMs(screenOn);
+        return screenOn ? NEARBY_PROBE_INTERVAL_SCREEN_ON_MS : NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS;
+    }
+
+    static boolean shouldProbe(boolean paused, long lastProbeAtMs, long nowMs,
+                               boolean screenOn, boolean forceProbe, boolean byNearby) {
+        if (!paused) return false;
+        if (forceProbe) return true;
+        if (lastProbeAtMs <= 0L) return true;
+        if (nowMs < lastProbeAtMs) return true;
+        return nowMs - lastProbeAtMs >= probeIntervalMs(screenOn, byNearby);
     }
 
     /** 暂停期间是否该发起一次短探测；亮屏/解锁可强制提前一次。 */
