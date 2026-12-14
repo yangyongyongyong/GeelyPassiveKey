@@ -5,7 +5,8 @@
 #   1. 准备 ~/.geely-beta.env（不要提交到仓库）：
 #        export ANDROID_KEYSTORE="/path/to/stable-signing.keystore"
 #        export BETA_ADMIN_TOKEN="与 Worker secret ADMIN_TOKEN 一致"
-#        export BETA_UIDS="GPK-EC54-FACD-A231-941F-B125"
+#        export BETA_CLIENT_TOKEN="与 Worker secret BETA_CLIENT_TOKEN 一致"
+#        export BETA_UIDS="GPK-XXXX-XXXX-XXXX-XXXX-XXXX"
 #   2. ./beta-publish.sh
 #
 # 成功后手机 App 的“测试通道”会在 2 分钟内发现新包；也可以点“立即检查更新”。
@@ -114,9 +115,26 @@ RESPONSE="$(curl -fsS --max-time 180 \
     "${ADMIN_URL}")"
 printf '%s\n' "$RESPONSE" | python3 -m json.tool
 
+if [ -n "${BETA_CLIENT_TOKEN:-}" ]; then
+    FIRST_UID="$(printf '%s' "$UIDS" | tr ',' ' ' | awk '{print $1}')"
+    MANIFEST_URL="${BETA_MANIFEST_URL:-https://geelyupdate.mq.lucadesign.uk/beta/update.json}"
+    if curl -fsS --max-time 30 \
+        -H "X-Geely-UID: ${FIRST_UID}" \
+        -H "X-Geely-Beta-Token: ${BETA_CLIENT_TOKEN}" \
+        "${MANIFEST_URL}" >/dev/null; then
+        echo "beta 鉴权校验通过（UID + 访问令牌）。"
+    else
+        echo "beta 鉴权校验失败：请确认 Worker secret BETA_CLIENT_TOKEN 与本地一致。" >&2
+        exit 1
+    fi
+else
+    echo "警告：本地未设置 BETA_CLIENT_TOKEN，跳过 beta 鉴权校验。" >&2
+fi
+
 cat <<EOF
 
 已发布 beta v${VERSION_NAME}（构建 ${NEXT_CODE}）。
-手机 App → 维护 → 开启“测试通道”，可在 2 分钟内自动发现，或点“立即检查更新”。
+手机 App → 维护 → 开启“测试通道”，粘贴 ~/.geely-beta.env 里的 BETA_CLIENT_TOKEN；
+可在 2 分钟内自动发现，或点“立即检查更新”。
 正式版发布仍走 GitHub tag / 稳定清单，不受影响。
 EOF

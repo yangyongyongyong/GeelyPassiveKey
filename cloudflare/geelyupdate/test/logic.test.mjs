@@ -77,12 +77,12 @@ test('builds validated private beta manifests', () => {
 });
 
 test('normalizes beta uid allowlist', () => {
-  assert.equal(isBetaUid('GPK-EC54-FACD-A231-941F-B125'), true);
-  assert.equal(isBetaUid('gpk-ec54-facd-a231-941f-b125'), true);
+  assert.equal(isBetaUid('GPK-1111-2222-3333-4444-5555'), true);
+  assert.equal(isBetaUid('gpk-1111-2222-3333-4444-5555'), true);
   assert.equal(isBetaUid('evil'), false);
-  assert.deepEqual(normalizeUidList('gpk-ec54-facd-a231-941f-b125, GPK-1111-2222-3333-4444-5555'), [
-    'GPK-EC54-FACD-A231-941F-B125',
-    'GPK-1111-2222-3333-4444-5555'
+  assert.deepEqual(normalizeUidList('gpk-1111-2222-3333-4444-5555, GPK-AAAA-BBBB-CCCC-DDDD-EEEE'), [
+    'GPK-1111-2222-3333-4444-5555',
+    'GPK-AAAA-BBBB-CCCC-DDDD-EEEE'
   ]);
   assert.deepEqual(normalizeUidList('not-a-uid'), []);
 });

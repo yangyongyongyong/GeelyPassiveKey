@@ -76,7 +76,8 @@ export default {
         service: 'geelypassivekey-update',
         mode: 'github-release-edge-cache+private-beta-kv',
         r2: false,
-        betaStore: 'kv'
+        betaStore: 'kv',
+        betaAuth: 'uid+token'
       });
     }
     if (url.pathname === '/update.json') return serveManifest(request, ctx);
@@ -101,6 +102,11 @@ function requestUid(request) {
 }
 
 async function isBetaAllowed(request, env) {
+  // 访问令牌是主门禁：公开 APK 里没有令牌，即使 UID 泄露也拿不到 beta。
+  const expectedToken = String(env?.BETA_CLIENT_TOKEN || '');
+  if (!expectedToken) return false;
+  const token = String(request.headers.get('x-geely-beta-token') || '').trim();
+  if (!constantTimeEquals(token, expectedToken)) return false;
   const uid = requestUid(request);
   if (!isBetaUid(uid)) return false;
   const envList = normalizeUidList(env?.BETA_UIDS);
@@ -108,6 +114,16 @@ async function isBetaAllowed(request, env) {
   if (!env?.BETA) return false;
   const stored = await env.BETA.get(BETA_UID_KEY);
   return normalizeUidList(stored).includes(uid);
+}
+
+function constantTimeEquals(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index++) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
 }
 
 function isAdmin(request, env) {

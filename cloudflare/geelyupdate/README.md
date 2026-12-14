@@ -34,8 +34,8 @@ npm run dev
 ### 接口
 
 ```text
-GET  /beta/update.json                 # 需要 X-Geely-UID 头（或 ?uid=GPK-...）
-GET  /beta/releases/<version>/<apk>    # 同上，且只允许当前 beta 清单里的 APK
+GET  /beta/update.json                 # 需要 X-Geely-UID 白名单 + X-Geely-Beta-Token
+GET  /beta/releases/<version>/<apk>    # 同上，且只允许当前 beta 清单里的 APK；任一不匹配 404
 GET  /admin/beta                       # Bearer ADMIN_TOKEN，查看当前 beta 清单/UID 数量
 POST /admin/beta                       # Bearer ADMIN_TOKEN，上传 APK + manifest
 ```
@@ -50,7 +50,7 @@ POST /admin/beta                       # Bearer ADMIN_TOKEN，上传 APK + manif
   "sha256": "sha256:...",
   "size": 360000,
   "apkBase64": "....",
-  "uids": ["GPK-EC54-FACD-A231-941F-B125"],
+  "uids": ["GPK-XXXX-XXXX-XXXX-XXXX-XXXX"],
   "force": false
 }
 ```
@@ -60,13 +60,16 @@ POST /admin/beta                       # Bearer ADMIN_TOKEN，上传 APK + manif
 ```bash
 cd cloudflare/geelyupdate
 ./setup-beta.sh
-npx wrangler secret put ADMIN_TOKEN
-npx wrangler secret put BETA_UIDS    # 可选，逗号分隔；也可由首次上传的 uids 写入 KV
+npx wrangler secret put ADMIN_TOKEN       # 上传认证
+npx wrangler secret put BETA_CLIENT_TOKEN # App 下载主门禁，必须设置
+npx wrangler secret put BETA_UIDS         # 可选，逗号分隔；也可由首次上传的 uids 写入 KV
 npm run deploy
 ```
 
 `ADMIN_TOKEN` 同时用于 Worker secret 和本地 `~/.geely-beta.env` 的 `BETA_ADMIN_TOKEN`。
-`BETA_UIDS` 也可只放在 Worker secret 中，不写进仓库；首个 beta 上传会在 KV 写入 `beta:uids`。
+`BETA_CLIENT_TOKEN` 同时用于 Worker secret 和本地 `~/.geely-beta.env` 的 `BETA_CLIENT_TOKEN`，
+由用户在 App「测试通道」里粘贴一次；它不在公开 APK/仓库中。beta 下载必须同时通过
+`X-Geely-UID` 白名单和 `X-Geely-Beta-Token`，任一不匹配返回 404。
 
 ### 本地发布
 
@@ -74,7 +77,8 @@ npm run deploy
 # ~/.geely-beta.env（不要提交）
 export ANDROID_KEYSTORE="/path/to/stable-signing.keystore"
 export BETA_ADMIN_TOKEN="..."
-export BETA_UIDS="GPK-EC54-FACD-A231-941F-B125"
+export BETA_CLIENT_TOKEN="..."
+export BETA_UIDS="GPK-XXXX-XXXX-XXXX-XXXX-XXXX"
 
 cd GeelyKeyRadarApp
 ./beta-publish.sh

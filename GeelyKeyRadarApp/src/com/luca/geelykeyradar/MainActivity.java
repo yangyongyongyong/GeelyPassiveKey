@@ -1124,6 +1124,13 @@ public class MainActivity extends Activity {
         settingUpdateSwitch = false;
         betaUpdateSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (settingUpdateSwitch) return;
+            if (isChecked && !UpdateManager.hasBetaToken(this)) {
+                settingUpdateSwitch = true;
+                betaUpdateSwitch.setChecked(false);
+                settingUpdateSwitch = false;
+                promptBetaToken(true);
+                return;
+            }
             UpdateManager.setBetaChannelEnabled(this, isChecked);
             if (isChecked) UpdateManager.checkNow(this, true);
             refreshUi();
@@ -1132,8 +1139,11 @@ public class MainActivity extends Activity {
         addSwitchRow(updateCard, "自动检查更新", "正式通道每 1 小时；测试通道每 2 分钟",
                 autoUpdateSwitch, false);
         addSwitchRow(updateCard, "测试通道",
-                "仅本机：从私有 beta 源拉取测试版，请求携带本机 GPK UID；其他人仍走正式版",
+                "仅本机：需要粘贴私有 beta 访问令牌；公开 APK 不含令牌，其他人无法下载",
                 betaUpdateSwitch, true);
+        Button betaTokenButton = outlinedButton("设置/更换测试令牌");
+        betaTokenButton.setOnClickListener(v -> promptBetaToken(false));
+        updateCard.addView(betaTokenButton, buttonLp());
         updateActionButton = tonalButton("立即检查更新");
         updateActionButton.setOnClickListener(v -> handleUpdateAction());
         updateCard.addView(updateActionButton, buttonLp());
@@ -1621,6 +1631,42 @@ public class MainActivity extends Activity {
         }
 
         if (vehicleParamView != null) vehicleParamView.setText(VehicleParameterProbe.loadDisplay(this));
+    }
+
+    /**
+     * 输入/更换测试通道令牌。
+     *
+     * 令牌只保存在本机；公开 APK 不包含它，因此即使 UID 被看到也无法下载 beta。
+     */
+    private void promptBetaToken(boolean enableAfter) {
+        EditText input = new EditText(this);
+        input.setHint("粘贴 ~/.geely-beta.env 里的 BETA_CLIENT_TOKEN");
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        String current = UpdateManager.getBetaToken(this);
+        if (!current.isEmpty()) input.setText(current);
+        new AlertDialog.Builder(this)
+                .setTitle("测试通道访问令牌")
+                .setMessage("令牌只保存在本机，请勿发到公开群聊或截图。公开 APK 不含该令牌；"
+                        + "即使别人知道你的 UID，没有令牌也无法读取 beta。")
+                .setView(input)
+                .setNegativeButton("取消", (dialog, which) -> refreshUi())
+                .setPositiveButton("保存", (dialog, which) -> {
+                    String token = input.getText() == null ? "" : input.getText().toString().trim();
+                    if (token.isEmpty()) {
+                        Toast.makeText(this, "令牌不能为空", Toast.LENGTH_SHORT).show();
+                        refreshUi();
+                        return;
+                    }
+                    UpdateManager.setBetaToken(this, token);
+                    if (enableAfter) {
+                        UpdateManager.setBetaChannelEnabled(this, true);
+                    }
+                    UpdateManager.checkNow(this, true);
+                    refreshUi();
+                })
+                .show();
     }
 
     /** 更新卡只显示当前真实状态；自动检查默认开启，周期固定为一小时。 */

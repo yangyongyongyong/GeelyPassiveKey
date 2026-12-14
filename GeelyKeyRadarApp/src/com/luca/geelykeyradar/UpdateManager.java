@@ -56,6 +56,7 @@ final class UpdateManager {
     private static final String UPDATE_DIR = "updates";
     private static final String KEY_AUTO_ENABLED = "auto_enabled";
     private static final String KEY_BETA_CHANNEL = "beta_channel";
+    private static final String KEY_BETA_TOKEN = "beta_token";
     private static final String KEY_LAST_ATTEMPT_MS = "last_attempt_ms";
     private static final String KEY_LAST_SUCCESS_MS = "last_success_ms";
     private static final String KEY_STATUS = "status";
@@ -148,6 +149,24 @@ final class UpdateManager {
         DiagnosticLog.event("Update", enabled ? "BETA_ENABLED" : "BETA_DISABLED", "");
     }
 
+    /** 测试通道访问令牌：只保存在本机，不上传、不写日志；公开 APK 不包含该值。 */
+    static String getBetaToken(Context context) {
+        return context == null ? "" : prefs(context).getString(KEY_BETA_TOKEN, "");
+    }
+
+    static boolean hasBetaToken(Context context) {
+        return !getBetaToken(context).trim().isEmpty();
+    }
+
+    static void setBetaToken(Context context, String token) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        String value = token == null ? "" : token.trim();
+        prefs(app).edit().putString(KEY_BETA_TOKEN, value).apply();
+        prefs(app).edit().putLong(KEY_LAST_ATTEMPT_MS, 0L).apply();
+        DiagnosticLog.event("Update", "BETA_TOKEN_SET", "present=" + !value.isEmpty());
+    }
+
     private static String[] manifestUrls(Context context) {
         if (isBetaChannelEnabled(context)) {
             return new String[]{UpdatePolicy.BETA_MANIFEST_URL, UpdatePolicy.CLOUDFLARE_MANIFEST_URL};
@@ -172,7 +191,9 @@ final class UpdateManager {
         }
         long last = app == null ? 0L : prefs(app).getLong(KEY_LAST_ATTEMPT_MS, 0L);
         if (isBetaChannelEnabled(app)) {
-            status = status + "\n测试通道：开启（每 2 分钟检查私有 beta 源）";
+            status = status + (hasBetaToken(app)
+                    ? "\n测试通道：开启（每 2 分钟检查私有 beta 源）"
+                    : "\n测试通道：缺少访问令牌，请在维护页设置");
         }
         return new Snapshot(auto, checking, downloading, ready, downloadedCode,
                 downloadedName == null ? "" : downloadedName, last, status);
@@ -371,7 +392,12 @@ final class UpdateManager {
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("User-Agent", "GeelyPassiveKey/" + installedVersionName(app));
             if (beta) {
+                String betaToken = getBetaToken(app);
+                if (betaToken.isEmpty()) {
+                    throw new UpdateException("测试通道缺少访问令牌，请先在维护页设置");
+                }
                 connection.setRequestProperty("X-Geely-UID", DeviceUid.get(app));
+                connection.setRequestProperty("X-Geely-Beta-Token", betaToken);
             }
             int code = connection.getResponseCode();
             if (code == 404) {
@@ -437,7 +463,12 @@ final class UpdateManager {
             connection.setInstanceFollowRedirects(true);
             connection.setRequestProperty("User-Agent", "GeelyPassiveKey/" + installedVersionName(app));
             if (asset.downloadUrl.startsWith(UpdatePolicy.BETA_RELEASE_PREFIX)) {
+                String betaToken = getBetaToken(app);
+                if (betaToken.isEmpty()) {
+                    throw new UpdateException("测试通道缺少访问令牌");
+                }
                 connection.setRequestProperty("X-Geely-UID", DeviceUid.get(app));
+                connection.setRequestProperty("X-Geely-Beta-Token", betaToken);
             }
             int code = connection.getResponseCode();
             if (code != 200) throw new UpdateException("APK 下载返回 HTTP " + code);

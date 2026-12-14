@@ -39,8 +39,8 @@ bash build.sh
 
 ## 3. ADB 连接约定（重要）
 
-用户手机是 **vivo V2426A（PD2426）**，设备 UID：
-`GPK-EC54-FACD-A231-941F-B125`。
+用户手机是 **vivo V2426A（PD2426）**。真实设备 UID 只放在本机 `~/.geely-beta.env`
+和 Worker KV 白名单，**不要写进仓库/文档**（公开 APK 即使被读到 UID，没有访问令牌也无法下载 beta）。
 
 **用户在家时无线 adb 通常是常开的。** 不要一看到 `adb devices` 为空就说“手机没连上/adb 没开”；先做下面的发现流程，再下结论。
 
@@ -111,18 +111,20 @@ PY
   ```bash
   export ANDROID_KEYSTORE="/path/to/stable.keystore"
   export BETA_ADMIN_TOKEN="与 Worker secret ADMIN_TOKEN 一致"
-  export BETA_UIDS="GPK-EC54-FACD-A231-941F-B125"
+  export BETA_CLIENT_TOKEN="与 Worker secret BETA_CLIENT_TOKEN 一致"
+  export BETA_UIDS="GPK-XXXX-XXXX-XXXX-XXXX-XXXX"
   ```
 - Worker 侧：
   - `cloudflare/geelyupdate/wrangler.jsonc` 绑定 KV `BETA`（id 已写入）。
-  - Worker secret：`ADMIN_TOKEN`；可选 `BETA_UIDS`。
-  - 首次配置：`cloudflare/geelyupdate/setup-beta.sh` → `wrangler secret put ADMIN_TOKEN` → `npm run deploy`。
-- 端点：
-  - `GET /beta/update.json`（需要 `X-Geely-UID` 白名单）
-  - `GET /beta/releases/<version>/<apk>`（同样校验 UID；非白名单 404）
-  - `GET/POST /admin/beta`（Bearer `ADMIN_TOKEN`）
-- App：维护 → **测试通道**；开启后每 2 分钟检查 beta 源，也可点“立即检查更新”。请求自动带本机 UID。
-- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.40-min / 640`，beta 已发布 `4.6.40-min-dev.641 / 641`。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
+  - Worker secret：`ADMIN_TOKEN`（上传）、`BETA_CLIENT_TOKEN`（App 下载主门禁）；可选 `BETA_UIDS`。
+  - 首次配置：`cloudflare/geelyupdate/setup-beta.sh` → 设置上述 secret → `npm run deploy`。
+- 端点（beta 下载需要 **UID + 令牌双门禁**）：
+  - `GET /beta/update.json`：`X-Geely-UID` 白名单 + `X-Geely-Beta-Token`
+  - `GET /beta/releases/<version>/<apk>`：同样校验；任一不匹配返回 404
+  - `GET/POST /admin/beta`：Bearer `ADMIN_TOKEN`
+  - `BETA_CLIENT_TOKEN` 不在公开仓库/公开 APK 里；用户首次开启测试通道时从 `~/.geely-beta.env` 粘贴到 App。即使 UID 泄露，没有令牌也拿不到 beta。
+- App：维护 → **测试通道**；首次开启会要求粘贴访问令牌，之后每 2 分钟检查 beta 源，也可点“立即检查更新”。
+- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.41-min / 642`，beta 由 `beta-publish.sh` 自动取 max(正式, 上次 beta)+1（下一个为 643）。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
 - beta APK 仍必须用同一签名证书；`UpdateManager` 安装前校验 SHA-256、包名、versionCode 和签名。
 
 ## 5. 当前关键设计（避免回退）
