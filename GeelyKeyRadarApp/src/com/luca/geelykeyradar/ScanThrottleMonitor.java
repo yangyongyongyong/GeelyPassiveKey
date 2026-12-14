@@ -158,11 +158,11 @@ final class ScanThrottleMonitor {
             summary = buildSystemLimitSummary(sys, failures3m, cbCount, piCount, reqMode);
         } else if (primaryThrottled) {
             level = Level.PRIMARY_THROTTLED;
-            if ("BALANCED".equals(reqMode)) {
-                title = "当前处于省电低占空比";
+            if ("BALANCED".equals(reqMode) || "LOW_POWER".equals(reqMode)) {
+                title = "当前处于低频扫描";
                 summary = String.format(Locale.ROOT,
-                        "最近 3 分钟：离车省电模式（BALANCED），主扫 %d 包、代扫 %d 包；靠近或亮屏将切回全速。",
-                        cbCount, piCount);
+                        "最近 3 分钟：低频扫描（%s），主扫 %d 包、代扫 %d 包；靠近或离开 Wi-Fi 将切回全速。",
+                        reqMode, cbCount, piCount);
             } else {
                 title = "⚠ 手机疑似降低主扫描频率";
                 summary = String.format(Locale.ROOT,

@@ -63,8 +63,6 @@ final class LiveActivity {
         boolean scanning = true;
         /** Wi-Fi 驻留省电已暂停连续扫描；这是用户主动的省电策略，不是异常。 */
         boolean wifiPaused;
-        /** 暂停期间正处于 2.5 秒短探测窗口。 */
-        boolean wifiProbeActive;
         /** 扫描刚停止的持续毫秒数；用于去抖，避免短探测窗口关闭就显示“正在恢复”。 */
         long scanStoppedMs = -1L;
         boolean geelyConnected;
@@ -294,19 +292,19 @@ final class LiveActivity {
             return result(Stage.WAKING_OFFICIAL, "发现", "发现车辆，准备连接银河",
                     String.format(Locale.ROOT, "RSSI %s · 已达到连接阈值", signal(value.rssi)), Tone.PROGRESS);
         }
+        if (value.wifiPaused) {
+            // Wi-Fi 驻留省电：保持硬件过滤的低频扫描，息屏靠近也能发现车辆。
+            return result(Stage.WAITING_SIGNAL, "等待",
+                    value.scanning ? "低频扫描中 · 等待车辆信号" : "正在恢复低频扫描",
+                    String.format(Locale.ROOT,
+                            "Wi-Fi 驻留省电 · 低频扫描（靠近自动全速）· 连接触发 ≥ %s dBm",
+                            signal((int) value.connectDbm)),
+                    Tone.IDLE);
+        }
         if (value.scanning) {
             return result(Stage.WAITING_SIGNAL, "等待", "等待车辆蓝牙信号",
                     String.format(Locale.ROOT, "自动运行中 · 连接触发 ≥ %s dBm",
                             signal((int) value.connectDbm)), Tone.IDLE);
-        }
-        if (value.wifiPaused) {
-            // Wi-Fi 驻留省电：两次短探测之间本来就不扫描，属于正常状态。
-            // 这里必须给出等待类文案，不能显示“正在恢复扫描”，否则会和短探测窗口反复切换。
-            return result(Stage.WAITING_SIGNAL, "等待",
-                    value.wifiProbeActive ? "正在短探测车辆蓝牙信号" : "已暂停连续扫描 · 等待车辆信号",
-                    String.format(Locale.ROOT, "Wi-Fi 驻留省电 · 每 15~30 秒短探测一次 · 连接触发 ≥ %s dBm",
-                            signal((int) value.connectDbm)),
-                    Tone.IDLE);
         }
         if (value.scanStoppedMs >= 0L && value.scanStoppedMs < SCAN_STOP_DEBOUNCE_MS) {
             // 扫描器重建、过滤切换会瞬时停扫；短暂窗口内继续显示等待，避免文案闪烁。

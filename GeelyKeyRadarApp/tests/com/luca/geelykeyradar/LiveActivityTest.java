@@ -228,26 +228,15 @@ public final class LiveActivityTest {
     /** Wi-Fi 驻留省电期间必须显示等待类文案，不能显示“正在恢复蓝牙扫描”。 */
     private static void wifiPauseIsWaitingNotRecovering() {
         LiveActivity.Input paused = new LiveActivity.Input();
-        paused.scanning = false;
+        paused.scanning = true;
         paused.wifiPaused = true;
         LiveActivity.Result result = LiveActivity.resolve(paused);
         check(result.stage == LiveActivity.Stage.WAITING_SIGNAL,
-                "Wi-Fi 暂停期间应为等待状态，实际=" + result.stage);
+                "Wi-Fi 低频扫描期间应为等待状态，实际=" + result.stage);
         check(!result.title.contains("恢复"),
-                "Wi-Fi 暂停期间不能显示恢复文案，实际=" + result.title);
-        check(result.detail.contains("短探测"), "文案应说明保留短探测");
-
-        paused.wifiProbeActive = true;
-        LiveActivity.Result probing = LiveActivity.resolve(paused);
-        check(probing.stage == LiveActivity.Stage.WAITING_SIGNAL,
-                "短探测窗口内仍应是等待状态");
-        check(!probing.title.contains("恢复"),
-                "短探测窗口不能显示恢复文案，实际=" + probing.title);
-
-        paused.scanning = true;
-        paused.wifiProbeActive = false;
-        check(LiveActivity.resolve(paused).stage == LiveActivity.Stage.WAITING_SIGNAL,
-                "探测成功恢复扫描后仍是等待状态");
+                "Wi-Fi 低频扫描期间不能显示恢复文案，实际=" + result.title);
+        check(result.detail.contains("低频扫描"), "文案应说明保持低频扫描");
+        check(!result.detail.contains("短探测"), "不应再显示短探测文案");
     }
 
     /** 扫描器重建的瞬时停扫不应立刻翻成“正在恢复”。 */

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 本地 beta 构建会用环境变量覆盖版本；命名回归必须只看 AndroidManifest.xml。
+unset VERSION_NAME_OVERRIDE VERSION_CODE_OVERRIDE
+
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/geely-apk-version.XXXXXX")"
 TEST_ROOT="$(cd "$TEST_ROOT" && pwd)"

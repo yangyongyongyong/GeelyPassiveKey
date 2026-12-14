@@ -208,6 +208,7 @@ public class MainActivity extends Activity {
     private Button permissionGuideButton;
     private Button updateActionButton;
     private Switch autoUpdateSwitch;
+    private Switch betaUpdateSwitch;
     private Switch widgetFallbackSwitch;
     private TextView widgetFallbackStatusView;
     private Button widgetBindButton;
@@ -1117,14 +1118,28 @@ public class MainActivity extends Activity {
             if (isChecked) UpdateManager.maybeAutoCheck(this);
             refreshUi();
         });
+        betaUpdateSwitch = switchToggle();
+        settingUpdateSwitch = true;
+        betaUpdateSwitch.setChecked(UpdateManager.isBetaChannelEnabled(this));
+        settingUpdateSwitch = false;
+        betaUpdateSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingUpdateSwitch) return;
+            UpdateManager.setBetaChannelEnabled(this, isChecked);
+            if (isChecked) UpdateManager.checkNow(this, true);
+            refreshUi();
+        });
         addDivider(updateCard);
-        addSwitchRow(updateCard, "自动检查更新", "默认每 1 小时检查；有新版自动下载",
+        addSwitchRow(updateCard, "自动检查更新", "正式通道每 1 小时；测试通道每 2 分钟",
                 autoUpdateSwitch, false);
+        addSwitchRow(updateCard, "测试通道",
+                "仅本机：从私有 beta 源拉取测试版，请求携带本机 GPK UID；其他人仍走正式版",
+                betaUpdateSwitch, true);
         updateActionButton = tonalButton("立即检查更新");
         updateActionButton.setOnClickListener(v -> handleUpdateAction());
         updateCard.addView(updateActionButton, buttonLp());
         updateCard.addView(text(
-                "优先从 Cloudflare R2 更新镜像下载，GitHub Release 作为兜底。安装前校验 SHA-256、包名、构建号和当前签名。",
+                "正式通道走 Cloudflare/GitHub；测试通道只从私有 beta 源下载，且只有白名单 UID 可访问。"
+                        + "安装前校验 SHA-256、包名、构建号和当前签名。",
                 12, COLOR_MUTED, Typeface.NORMAL), supportLp());
         maintenancePage.addView(updateCard, cardLp());
 
@@ -1546,15 +1561,10 @@ public class MainActivity extends Activity {
                                     ? ("已开启 (" + (status.powerSaveAwayIdle ? "离车降频 " : "近车全速 ")
                                     + status.scanPowerMode + ")")
                                     : "关闭 (标准全速 " + status.scanPowerMode + ")") + "\n"
-                            + "Wi-Fi 省电：" + (status.wifiPauseEnabled
-                                    ? (status.wifiPaused ? "已暂停连续扫描"
-                                    : "监听中") + " · " + (status.currentWifiSsid.isEmpty()
-                                    ? "Wi-Fi 未读取" : status.currentWifiSsid)
-                                    : "关闭")
+                            + "Wi-Fi 省电：" + wifiPauseStatusLine(status)
+                            + (status.currentWifiSsid.isEmpty() ? "" : " · " + status.currentWifiSsid)
                             + (status.wifiNearbyEnabled
-                                    ? " · 附近判定 " + (status.wifiPausedByNearby ? "已命中"
-                                    : (status.wifiNearbyHit ? "正在确认" : "监听中"))
-                                    + "（" + status.wifiNearbySsidCount + " 个）"
+                                    ? " · 附近判定 " + status.wifiNearbySsidCount + " 个"
                                     : "") + "\n"
                             + "蓝牙扫描：" + scanStateText(status) + "\n"
                             + "有线充电：" + (status.wiredCharging
@@ -1618,6 +1628,9 @@ public class MainActivity extends Activity {
         if (updateStatusView == null || updateActionButton == null || autoUpdateSwitch == null) return;
         settingUpdateSwitch = true;
         autoUpdateSwitch.setChecked(UpdateManager.isAutoEnabled(this));
+        if (betaUpdateSwitch != null) {
+            betaUpdateSwitch.setChecked(UpdateManager.isBetaChannelEnabled(this));
+        }
         settingUpdateSwitch = false;
         String checked = update.lastCheckAtMs <= 0L ? "尚未检查"
                 : "上次检查：" + new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
@@ -1750,7 +1763,6 @@ public class MainActivity extends Activity {
         input.identityComplete = status.identityLearned;
         input.scanning = status.scanning;
         input.wifiPaused = status.wifiPaused;
-        input.wifiProbeActive = status.wifiProbeActive;
         // 扫描停止的持续时长用于去抖：短探测窗口关闭、扫描器重建都会瞬时停扫，
         // 只有停够 SCAN_STOP_DEBOUNCE_MS 才认为是真的异常并显示“正在恢复扫描”。
         input.scanStoppedMs = (!status.scanning && status.lastScanInterruptedAtWallMs > 0L)
@@ -3773,11 +3785,53 @@ public class MainActivity extends Activity {
         if (!status.serviceEnabled) return "已停止（服务总开关关闭）";
         if (!status.bluetoothOn) return "无法扫描（系统蓝牙已关闭）";
         if (status.scanning) {
-            return status.wifiProbeActive ? "正在扫描（Wi-Fi 驻留短探测窗口）" : "正在扫描";
+            return status.wifiPaused ? "低频扫描中（Wi-Fi 驻留）" : "正在扫描";
         }
-        if (status.wifiProbeActive) return "即将开始短探测";
-        if (status.wifiPaused) return "已暂停，等待下一次短探测";
+        if (status.wifiPaused) return "正在恢复低频扫描";
         return "未在扫描，正在自动恢复";
+    }
+
+    /** 通知/首页共用：区分“仍在指定 Wi-Fi”“已断开/已消失但保留宽限”“附近通道”。 */
+    private static String wifiPauseStatusShort(PassiveKeyService.Status status) {
+        if (status == null) return "已暂停连续扫描";
+        switch (status.wifiPauseStatus) {
+            case "CONNECTED_DISCONNECTED":
+                return "Wi-Fi 已断开，即将恢复全速扫描";
+            case "CONNECTED_UNREADABLE":
+                return "Wi-Fi 名称暂不可读，保持低频扫描";
+            case "NEARBY_LOST":
+                return "附近 Wi-Fi 已消失，即将恢复全速扫描";
+            case "NEARBY_UNREADABLE":
+                return "附近 Wi-Fi 状态暂不可读，保持低频扫描";
+            case "NEARBY":
+                return "附近命中，低频扫描中，靠近自动全速";
+            case "CONNECTED":
+                return "低频扫描中，靠近自动全速";
+            default:
+                return "低频扫描中";
+        }
+    }
+
+    private static String wifiPauseStatusLine(PassiveKeyService.Status status) {
+        if (status == null) return "未知";
+        if (!status.wifiPauseEnabled && !status.wifiNearbyEnabled) return "关闭";
+        if (!status.wifiPaused) {
+            return status.wifiNearbyEnabled && status.wifiNearbyHit ? "附近已命中，确认中" : "监听中";
+        }
+        switch (status.wifiPauseStatus) {
+            case "CONNECTED_DISCONNECTED":
+                return "Wi-Fi 已断开 · 即将恢复全速";
+            case "CONNECTED_UNREADABLE":
+                return "Wi-Fi 名称暂不可读 · 低频扫描";
+            case "NEARBY_LOST":
+                return "附近 Wi-Fi 已消失 · 即将恢复全速";
+            case "NEARBY_UNREADABLE":
+                return "附近 Wi-Fi 状态暂不可读 · 低频扫描";
+            case "NEARBY":
+                return "附近命中 · 低频扫描";
+            default:
+                return "低频扫描中";
+        }
     }
 
     private void refreshWifiPauseUi(PassiveKeyService.Status status) {
@@ -3810,7 +3864,7 @@ public class MainActivity extends Activity {
         if (!enabled) {
             detail.append(" · 功能已关闭，保持正常扫描");
         } else if (paused) {
-            detail.append(" · 已暂停连续扫描，仅保留每 15~30 秒一次的 2.5 秒短探测");
+            detail.append(" · ").append(wifiPauseStatusShort(status));
         } else {
             detail.append(" · 监听中；命中名单且车辆安静后暂停");
         }

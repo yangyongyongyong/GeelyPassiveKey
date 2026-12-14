@@ -43,8 +43,19 @@ read_manifest_version() {
 
 VERSION_NAME="$(read_manifest_version versionName)"
 VERSION_CODE="$(read_manifest_version versionCode)"
+# 本地 beta 构建只覆盖 APK 内嵌版本和文件名，不修改工作区 AndroidManifest.xml。
+if [ -n "${VERSION_NAME_OVERRIDE:-}" ]; then
+    VERSION_NAME="$VERSION_NAME_OVERRIDE"
+fi
+if [ -n "${VERSION_CODE_OVERRIDE:-}" ]; then
+    VERSION_CODE="$VERSION_CODE_OVERRIDE"
+fi
 if [ -z "$VERSION_NAME" ] || [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]]; then
     echo "AndroidManifest.xml 必须提供非空 versionName 和数字 versionCode" >&2
+    exit 1
+fi
+if (( VERSION_CODE <= 0 || VERSION_CODE > 2100000000 )); then
+    echo "versionCode 超出 Android 允许范围: $VERSION_CODE" >&2
     exit 1
 fi
 # 保留版本名常用字符，斜杠、空白等替换为短横线，防止文件名生成额外目录。
@@ -182,6 +193,9 @@ echo "[2/6] 编译资源"
 "$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/res" -o "$BUILD_DIR/res.zip"
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" \
     --manifest "$APP_DIR/AndroidManifest.xml" \
+    --replace-version \
+    --version-name "$VERSION_NAME" \
+    --version-code "$VERSION_CODE" \
     --java "$GEN_DIR" \
     -o "$BUILD_DIR/unsigned.apk" \
     "$BUILD_DIR/res.zip"

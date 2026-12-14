@@ -101,6 +101,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private static final long LOCK_CONFIRMATION_WINDOW_MS = 6_000L;
     /** 上锁未确认时在常驻通知中持续提示的时长。 */
     private static final long LOCK_UNCONFIRMED_ALERT_MS = 3 * 60 * 1000L;
+    /** Wi-Fi 低频过滤扫描长时间无本车回调时定期重建，避免个别 ROM 静默挂起扫描。 */
+    private static final long WIFI_LOW_POWER_RESTART_MS = 5 * 60 * 1000L;
+    /** 亮屏/解锁后临时切全速的窗口；之后自动回到低频过滤扫描。 */
+    private static final long WIFI_INTERACTIVE_SCAN_MS = 20_000L;
 
     private static volatile boolean running = false;
     private static volatile PassiveKeyService instance;
@@ -156,10 +160,11 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private volatile List<String> wifiPauseSsids = new ArrayList<>();
     private volatile String currentWifiSsid = "";
     private volatile boolean wifiPaused = false;
+    /** 亮屏/解锁后的临时全速扫描截止时刻。 */
+    private volatile long wifiInteractiveUntilMs = 0L;
+    /** 暂停细分状态：CONNECTED / CONNECTED_DISCONNECTED / CONNECTED_UNREADABLE / NEARBY / NEARBY_LOST / NONE。 */
+    private volatile String wifiPauseStatus = "NONE";
     private volatile long wifiMatchedSinceMs = 0L;
-    private volatile long wifiProbeUntilMs = 0L;
-    private volatile long lastWifiProbeAtMs = 0L;
-    private long lastWifiProbeLogAtMs = 0L;
     private volatile boolean wifiSampleDirty = true;
     private long lastWifiSampleAtMs = 0L;
     /** 连续读取 SSID 失败的起点；宽限期内保持暂停与原名称，避免一次读失败就退暂停。 */
@@ -365,8 +370,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public boolean powerSaveAwayIdle;
         public boolean wifiPauseEnabled;
         public boolean wifiPaused;
+        public String wifiPauseStatus = "NONE";
         /** 暂停期间处于 2.5 秒短探测窗口内，此刻确实在扫 BLE。 */
-        public boolean wifiProbeActive;
         public String currentWifiSsid = "";
         public int wifiPauseSsidCount;
         /** 最近一次 SSID 读取结果分类名，null 表示尚未读取。 */
@@ -688,10 +693,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.powerSaveAwayIdle = isAwayIdleState(now);
         status.wifiPauseEnabled = wifiPauseEnabled;
         status.wifiPaused = wifiPaused;
+        status.wifiPauseStatus = wifiPauseStatus;
         status.currentWifiSsid = currentWifiSsid;
         status.wifiPauseSsidCount = wifiPauseSsids == null ? 0 : wifiPauseSsids.size();
         status.wifiPaused = wifiPaused;
-        status.wifiProbeActive = wifiPaused && now < wifiProbeUntilMs;
         status.wifiSsidStatus = lastWifiSsidStatus == null ? "" : lastWifiSsidStatus.name();
         status.wifiSsidMissingMs = wifiSsidMissingSinceMs <= 0L
                 ? -1L : Math.max(0L, now - wifiSsidMissingSinceMs);
@@ -704,8 +709,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.wifiPausedByNearby = wifiPausedByNearby;
         status.wifiPausedByConnected = wifiPausedByConnected;
         status.wifiSsidPermission = WifiSsidReader.hasSsidPermission(this);
-        status.scanPowerMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
-                ? "BALANCED" : "LOW_LATENCY";
+        status.scanPowerMode = scanModeLabel(activeScanPowerMode);
         status.scanMatchMode = activeScanMatchMode;
         status.try2mPhy = try2mPhy;
         status.bluetoothCapabilities = bluetoothCapabilities == null
@@ -1249,22 +1253,22 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         wifiSampleDirty = true;
         if (!enabled) {
             wifiMatchedSinceMs = 0L;
-            wifiProbeUntilMs = 0L;
         }
         long now = SystemClock.elapsedRealtime();
         boolean paused = refreshWifiPauseState(now);
-        if (paused && isScanning) {
-            stopBleScan();
-        } else if (!paused && serviceEnabled && !isScanning) {
+        if (serviceEnabled && !isScanning) {
             handler.removeCallbacks(restartScanRunnable);
             nextScanRetryAtMs = 0L;
             startBleScan();
+        } else if (serviceEnabled) {
+            // 开启时把当前扫描切到低频过滤档，不再完全停扫。
+            syncScanPowerModeIfNeeded(now, true);
         }
         DiagnosticLog.event("Power", "WIFI_PAUSE_SET",
                 "enabled=" + enabled + " paused=" + paused
                         + " list=" + (wifiPauseSsids == null ? 0 : wifiPauseSsids.size()));
         appendLog("Wi-Fi 驻留省电: " + (enabled
-                ? "开（连接指定 Wi-Fi 时暂停扫描，保留每 15~30 秒短探测）"
+                ? "开（连接指定 Wi-Fi 时低频扫描，息屏靠近仍可解锁）"
                 : "关（保持正常扫描）"));
         updateNotificationIfNeeded(true);
     }
@@ -1275,13 +1279,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         identityStore.setWifiPauseSsids(wifiPauseSsids);
         wifiSampleDirty = true;
         wifiMatchedSinceMs = 0L;
-        wifiProbeUntilMs = 0L;
         long now = SystemClock.elapsedRealtime();
         boolean paused = refreshWifiPauseState(now);
-        if (!paused && serviceEnabled && !isScanning) {
+        if (serviceEnabled && !isScanning) {
             handler.removeCallbacks(restartScanRunnable);
             nextScanRetryAtMs = 0L;
             startBleScan();
+        } else if (serviceEnabled) {
+            syncScanPowerModeIfNeeded(now, true);
         }
         DiagnosticLog.event("Power", "WIFI_PAUSE_LIST_SET",
                 "count=" + wifiPauseSsids.size() + " paused=" + paused);
@@ -1436,10 +1441,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 startBleScan();
             }
             DiagnosticLog.detail("Power", "WIFI_RECHECK", "paused=" + paused
+                    + " status=" + wifiPauseStatus
                     + " ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
                     + " ssid_status=" + lastWifiSsidStatus
                     + " missing_ms=" + age(now, wifiSsidMissingSinceMs)
                     + " scanning=" + isScanning);
+            // Wi-Fi 断开/切换属于用户可见状态变化，不等到下一次 tick 才改通知；
+            // 文案去重会保证没有变化时不重复 notify。
+            updateNotificationIfNeeded(true);
         }
     };
 
@@ -1453,8 +1462,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             wifiPaused = false;
             wifiPausedByConnected = false;
             wifiPausedByNearby = false;
+            wifiPauseStatus = "NONE";
             wifiMatchedSinceMs = 0L;
-            wifiProbeUntilMs = 0L;
             currentWifiSsid = "";
             return false;
         }
@@ -1516,11 +1525,15 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         wifiPausedByConnected = pauseByConnected;
         wifiPausedByNearby = pauseByNearby && !pauseByConnected;
         boolean pause = pauseByConnected || pauseByNearby;
+        wifiPauseStatus = WifiPausePolicy.pauseStatus(
+                pause, pauseByConnected, wifiSsidMissingSinceMs > 0L,
+                lastWifiSsidStatus == WifiSsidStatus.NOT_CONNECTED
+                        || lastWifiSsidStatus == WifiSsidStatus.NO_WIFI_SERVICE,
+                pauseByNearby, wifiNearbyHit,
+                lastWifiNearbyStatus == WifiNearbyScanner.Status.OK
+                        || lastWifiNearbyStatus == WifiNearbyScanner.Status.EMPTY);
         if (pause != wifiPaused) {
             wifiPaused = pause;
-            if (!pause) {
-                wifiProbeUntilMs = 0L;
-            }
             DiagnosticLog.event("Power", pause ? "WIFI_PAUSE_ENTER" : "WIFI_PAUSE_EXIT",
                     "by_connected=" + pauseByConnected + " by_nearby=" + pauseByNearby
                             + " ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
@@ -1591,25 +1604,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                         + " rssi=" + match.strongestRssi
                         + " list=" + wifiNearbySsids.size()
                         + " bssid_list=" + wifiNearbyBssids.size());
-    }
-
-    /** 暂停窗口内（两次短探测之间）禁止启动任何 BLE 扫描。 */
-    private boolean isWifiScanSuspended(long now) {
-        return wifiPaused && now >= wifiProbeUntilMs;
-    }
-
-    /** 亮屏/解锁等交互窗口允许提前做一次短探测，尽快发现走向车辆的用户。 */
-    private void requestWifiProbe(long now, String reason) {
-        if (!wifiPaused) return;
-        lastWifiProbeAtMs = now;
-        wifiProbeUntilMs = now + WifiPausePolicy.PROBE_DURATION_MS;
-        if (!isScanning) {
-            handler.removeCallbacks(restartScanRunnable);
-            nextScanRetryAtMs = 0L;
-            startBleScan();
-        }
-        DiagnosticLog.detail("Power", "WIFI_PAUSE_PROBE",
-                "reason=" + reason + " window_ms=" + WifiPausePolicy.PROBE_DURATION_MS);
     }
 
     public void setBlockWhenChargingEnabled(boolean enabled) {
@@ -1694,7 +1688,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         } else {
             wifiPaused = false;
             wifiMatchedSinceMs = 0L;
-            wifiProbeUntilMs = 0L;
+            wifiInteractiveUntilMs = 0L;
             lockUnconfirmedAlertUntilMs = 0L;
             lockUnconfirmedReason = "";
             lockVerifyAtMs = 0L;
@@ -1967,13 +1961,33 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         return ScanSettings.MATCH_MODE_AGGRESSIVE;
     }
 
+    /**
+     * Wi-Fi 驻留时的低频扫描档位。
+     *
+     * 已连接通道：车辆很可能就停在家里/公司，用 BALANCED 把发现延迟压到约 2 秒；
+     * 附近通道：车辆通常不在此处，用更省电的 LOW_POWER（约 5 秒周期）。
+     * 两者发现本车后都会由暂停退出逻辑切回正常全速。
+     */
+    private int wifiPauseScanMode() {
+        long now = SystemClock.elapsedRealtime();
+        if (now < wifiInteractiveUntilMs) {
+            // 用户刚亮屏/解锁，正在走向或已经在车旁：短暂全速，之后自动回落低频。
+            return ScanSettings.SCAN_MODE_LOW_LATENCY;
+        }
+        return wifiPausedByNearby
+                ? ScanSettings.SCAN_MODE_LOW_POWER
+                : ScanSettings.SCAN_MODE_BALANCED;
+    }
+
+    private static String scanModeLabel(int mode) {
+        if (mode == ScanSettings.SCAN_MODE_LOW_POWER) return "LOW_POWER";
+        if (mode == ScanSettings.SCAN_MODE_BALANCED) return "BALANCED";
+        return "LOW_LATENCY";
+    }
+
     /** 使用硬件过滤开启低延迟扫描，失败时保持过滤条件重试，避免息屏静默挂起。 */
     private void startBleScan() {
         if (!serviceEnabled) {
-            return;
-        }
-        // Wi-Fi 驻留暂停期间只允许周期性短探测窗口开启扫描。
-        if (isWifiScanSuspended(SystemClock.elapsedRealtime())) {
             return;
         }
         if (!hasBluetoothPermission()) {
@@ -2006,9 +2020,15 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 bleScanner.stopScan(scanCallback);
             } catch (Throwable ignored) {
             }
-            PowerSavePolicy.ScanPowerMode desiredPowerMode = desiredScanPowerMode(now);
-            int androidScanMode = desiredPowerMode == PowerSavePolicy.ScanPowerMode.BALANCED
-                    ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
+            int androidScanMode;
+            if (wifiPaused) {
+                // Wi-Fi 驻留期间不再完全停扫，而是用硬件过滤的低频扫描兜住息屏靠近。
+                androidScanMode = wifiPauseScanMode();
+            } else {
+                PowerSavePolicy.ScanPowerMode desiredPowerMode = desiredScanPowerMode(now);
+                androidScanMode = desiredPowerMode == PowerSavePolicy.ScanPowerMode.BALANCED
+                        ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
+            }
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(androidScanMode)
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
@@ -2027,13 +2047,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             if (continuousScanStartedAtWallMs <= 0L) {
                 continuousScanStartedAtWallMs = System.currentTimeMillis();
             }
-            // Wi-Fi 短探测每 15~30 秒一次，不能照常写完整 SCAN_START 诊断，否则日志写入本身成为耗电项。
-            if (!wifiPaused) {
-                String modeLabel = androidScanMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY";
-                DiagnosticLog.detail("Scan", "SCAN_START", "filters=" + filters.size() + " filter_mode=" + plan.mode
-                        + " mode=" + modeLabel + " report_delay_ms=0 " + environmentDiagnostic());
-                appendDiagnostic("开始硬件过滤扫描(" + modeLabel + ") · " + plan.mode);
-            }
+            String modeLabel = scanModeLabel(androidScanMode);
+            DiagnosticLog.detail("Scan", "SCAN_START", "filters=" + filters.size() + " filter_mode=" + plan.mode
+                    + " mode=" + modeLabel + " report_delay_ms=0 " + environmentDiagnostic());
+            appendDiagnostic("开始硬件过滤扫描(" + modeLabel + ") · " + plan.mode);
             syncSystemAuxScan(plan, androidScanMode, now);
             updateNotificationIfNeeded(true);
         } catch (SecurityException se) {
@@ -2147,24 +2164,18 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 // 首次健康重建说明系统回调已停滞；连续区间从恢复后的下一次SCAN_START重新起算。
                 continuousScanStartedAtWallMs = 0L;
             }
-            // 暂停期间的探测起停不逐次写日志；进入暂停时的 WIFI_PAUSE_ENTER 已记录原因。
-            if (!wifiPaused) {
-                DiagnosticLog.event("Scan", "SCAN_INTERRUPTED",
-                        "reason=" + reason
-                                + " age_ms=" + age(SystemClock.elapsedRealtime(), lastScanStartAtMs));
-            }
+            DiagnosticLog.event("Scan", "SCAN_INTERRUPTED",
+                    "reason=" + reason
+                            + " age_ms=" + age(SystemClock.elapsedRealtime(), lastScanStartAtMs));
         }
-        if (!wifiPaused) {
-            DiagnosticLog.detail("Scan", "SCAN_STOP", scanDiagnostic(SystemClock.elapsedRealtime(), false));
-        }
+        DiagnosticLog.detail("Scan", "SCAN_STOP", scanDiagnostic(SystemClock.elapsedRealtime(), false));
     }
 
     /** 只有用户/系统明确停扫才结束“连续扫描会话”；内部重建仍属同一段连续可用期。 */
     private static boolean endsContinuousScanSession(String reason) {
         return "SERVICE_DISABLED".equals(reason)
                 || "BLUETOOTH_OFF".equals(reason)
-                || "SERVICE_STOPPED".equals(reason)
-                || "WIFI_PAUSE".equals(reason);
+                || "SERVICE_STOPPED".equals(reason);
     }
 
     /** 扫描中断原因取当前最相关的业务状态，不把正常省电重启误写成异常。 */
@@ -4595,7 +4606,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private void syncProximityListener(long now) {
         if (sensorManager == null || proximitySensor == null) return;
         long lastActivity = Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs);
-        boolean shouldKeep = !wifiPaused && PowerSavePolicy.shouldKeepProximityListener(
+        // Wi-Fi 低频扫描期间仍保留近距传感器：手机在口袋里靠近时，遮挡补偿直接决定
+        // 解锁阈值是否可达；传感器本身功耗很低，不能为了省电把息屏靠近解锁做废。
+        boolean shouldKeep = wifiPaused || PowerSavePolicy.shouldKeepProximityListener(
                 powerSaveEnabled, serviceEnabled, geelyConnected, gattConnected, lastActivity, now);
         if (shouldKeep && !proximityRegistered) {
             try {
@@ -4663,7 +4676,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         screenOn = true;
         releaseWakeLock();
         WidgetTokenBridge.setPowerSaveState(powerSaveEnabled, false);
-        if (wifiPaused) requestWifiProbe(now, reason);
+        if (wifiPaused) {
+            // 亮屏/解锁只作为“临时全速”加速窗口，息屏靠近仍由低频过滤扫描兜住。
+            wifiInteractiveUntilMs = now + WIFI_INTERACTIVE_SCAN_MS;
+        }
         if (!isScanning && bluetoothAdapter != null && bluetoothAdapter.isEnabled()) {
             handler.removeCallbacks(restartScanRunnable);
             nextScanRetryAtMs = 0L;
@@ -4966,10 +4982,15 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     }
 
     private void syncScanPowerModeIfNeeded(long now, boolean urgentUpgrade) {
-        if (!serviceEnabled || !isScanning || compatibilityCaptureSession != null || wifiPaused) return;
-        PowerSavePolicy.ScanPowerMode desired = desiredScanPowerMode(now);
-        int desiredAndroidMode = desired == PowerSavePolicy.ScanPowerMode.BALANCED
-                ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
+        if (!serviceEnabled || !isScanning || compatibilityCaptureSession != null) return;
+        int desiredAndroidMode;
+        if (wifiPaused) {
+            desiredAndroidMode = wifiPauseScanMode();
+        } else {
+            PowerSavePolicy.ScanPowerMode desired = desiredScanPowerMode(now);
+            desiredAndroidMode = desired == PowerSavePolicy.ScanPowerMode.BALANCED
+                    ? ScanSettings.SCAN_MODE_BALANCED : ScanSettings.SCAN_MODE_LOW_LATENCY;
+        }
         if (desiredAndroidMode == activeScanPowerMode) return;
         long delay = SCAN_RESTART_BUDGET.delayMs(now);
         if (delay > 0L) {
@@ -4979,8 +5000,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return;
         }
         DiagnosticLog.event("Power", "SCAN_POWER_MODE_SWITCH",
-                "from=" + (activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY")
-                        + " to=" + desired + " urgent=" + urgentUpgrade);
+                "from=" + scanModeLabel(activeScanPowerMode)
+                        + " to=" + scanModeLabel(desiredAndroidMode)
+                        + " wifi_paused=" + wifiPaused + " urgent=" + urgentUpgrade);
         stopBleScan(true);
         startBleScan();
     }
@@ -5056,37 +5078,28 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             }
             boolean wifiPausedNow = refreshWifiPauseState(now);
             if (wifiPausedNow) {
-                if (now < wifiProbeUntilMs) {
-                    // 短探测窗口内保持扫描，窗口结束后立即停掉。
-                    if (!isScanning) startBleScan();
+                // 不完全停扫：保持硬件过滤的低频扫描，息屏靠近也能在几秒内发现车辆。
+                if (!isScanning) {
+                    handler.removeCallbacks(restartScanRunnable);
+                    nextScanRetryAtMs = 0L;
+                    startBleScan();
                 } else {
-                    if (isScanning) stopBleScan();
-                    if (WifiPausePolicy.shouldProbe(true, lastWifiProbeAtMs, now, screenOn,
-                            false, wifiPausedByNearby)) {
-                        lastWifiProbeAtMs = now;
-                        wifiProbeUntilMs = now + WifiPausePolicy.PROBE_DURATION_MS;
-                        if (lastWifiProbeLogAtMs == 0L
-                                || now < lastWifiProbeLogAtMs
-                                || now - lastWifiProbeLogAtMs >= 5 * 60_000L) {
-                            lastWifiProbeLogAtMs = now;
-                            DiagnosticLog.detail("Power", "WIFI_PAUSE_PROBE_CYCLE",
-                                    "ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
-                                            + " interval_ms=" + WifiPausePolicy.probeIntervalMs(
-                                            screenOn, wifiPausedByNearby)
-                                            + " by_nearby=" + wifiPausedByNearby
-                                            + " screen_on=" + screenOn
-                                            + " vehicle_age_ms=" + age(now,
-                                            Math.max(lastTargetAdvertAtMs, lastVehicleSignalAtMs)));
-                        }
-                        startBleScan();
-                    }
+                    syncScanPowerModeIfNeeded(now, false);
+                }
+                // 长时间没有本车回调时定期重建，防止个别 ROM 把低频扫描静默挂起。
+                if (isScanning && lastScanStartAtMs > 0L
+                        && now >= lastScanStartAtMs
+                        && now - lastScanStartAtMs >= WIFI_LOW_POWER_RESTART_MS) {
+                    DiagnosticLog.detail("Scan", "WIFI_LOW_POWER_RESTART",
+                            scanDiagnostic(now, false));
+                    stopBleScan(true);
+                    startBleScan();
                 }
             }
             if (serviceEnabled && !isScanning && hasBluetoothPermission()
                     && bluetoothAdapter != null && bluetoothAdapter.isEnabled()
                     && now >= nextScanRetryAtMs
                     && !handler.hasCallbacks(restartScanRunnable)
-                    && !isWifiScanSuspended(now)
                     && (now - lastScanRecoveryAtMs) >= 2000L) {
                 lastScanRecoveryAtMs = now;
                 startBleScan();
@@ -5226,10 +5239,26 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             text = identity == null ? "正在学习本车蓝牙身份" : "等待银河蓝牙连接 · " + lastZone;
             if (wifiPaused) {
                 // 不在锁屏可见的常驻通知里暴露家庭/公司 Wi-Fi 名称。
-                // 整个暂停期间保持同一句，避免每 15~30 秒在“暂停/探测”之间反复跳文案。
-                text = wifiPausedByNearby
-                        ? "附近有指定 Wi-Fi · 连续扫描已暂停 · 每 15~30 秒短探测"
-                        : "Wi-Fi 驻留省电 · 连续扫描已暂停 · 每 15~30 秒短探测";
+                // 连接/附近名单位于宽限期时立刻改成“已断开/已消失”，不要继续显示驻留省电。
+                if (wifiPausedByConnected) {
+                    if ("CONNECTED_DISCONNECTED".equals(wifiPauseStatus)) {
+                        text = "Wi-Fi 已断开 · 即将恢复全速扫描";
+                    } else if ("CONNECTED_UNREADABLE".equals(wifiPauseStatus)) {
+                        text = "Wi-Fi 名称暂不可读 · 保持低频扫描";
+                    } else {
+                        text = "Wi-Fi 驻留省电 · 低频扫描中 · 靠近自动全速";
+                    }
+                } else if (wifiPausedByNearby) {
+                    if ("NEARBY_LOST".equals(wifiPauseStatus)) {
+                        text = "附近 Wi-Fi 信号已消失 · 即将恢复全速扫描";
+                    } else if ("NEARBY_UNREADABLE".equals(wifiPauseStatus)) {
+                        text = "附近 Wi-Fi 状态暂不可读 · 保持低频扫描";
+                    } else {
+                        text = "附近有指定 Wi-Fi · 低频扫描中 · 靠近自动全速";
+                    }
+                } else {
+                    text = "低频扫描中 · 等待车辆信号";
+                }
             } else if (isChargingBlocked()) {
                 // 插线禁控只禁止解闭锁，从不影响 BLE 扫描；写明“仍在扫描”避免两条策略被当成冲突。
                 text = "插线禁控解闭锁 · 蓝牙仍在扫描";
@@ -5424,7 +5453,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return "run=" + serviceRun + " enabled=" + serviceEnabled + " power_save=" + powerSaveEnabled
                     + " wifi_pause=" + wifiPauseEnabled + " wifi_paused=" + wifiPaused
                     + " wifi_ssid_id=" + DiagnosticLog.fingerprint(currentWifiSsid)
-                    + " scan_power=" + (activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED ? "BALANCED" : "LOW_LATENCY")
+                    + " scan_power=" + scanModeLabel(activeScanPowerMode)
                     + " unlock_on_connect=" + unlockOnOfficialConnect + " auto_unlock=" + autoUnlock
                     + " auto_lock=" + autoLock + " connect_dbm=" + connectDbm
                 + " wired=" + wiredCharging + " block_charging=" + blockWhenCharging
@@ -5449,8 +5478,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
 
     /** 扫描漏斗计数既包含总量也包含窗口增量，零回调与有回调被过滤可以区分。 */
     private ScanThrottleMonitor.Result evaluateScanThrottle(long now) {
-        String reqMode = activeScanPowerMode == ScanSettings.SCAN_MODE_BALANCED
-                ? "BALANCED" : "LOW_LATENCY";
+        String reqMode = scanModeLabel(activeScanPowerMode);
         return scanThrottleMonitor.evaluate(now, reqMode,
                 PermissionStatus.readBackgroundRestrictionsCached(this));
     }

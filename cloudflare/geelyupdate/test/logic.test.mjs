@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReleasePath, rewriteManifest } from '../src/index.js';
+import {
+  betaManifest,
+  isBetaUid,
+  normalizeUidList,
+  parseBetaReleasePath,
+  parseReleasePath,
+  rewriteManifest
+} from '../src/index.js';
 
 const versionName = '4.6.1-min';
 const versionCode = 601;
@@ -32,6 +39,52 @@ test('rewrites valid GitHub manifest to Cloudflare URL', () => {
   }, 'https://geelyupdate.mq.lucadesign.uk');
   assert.equal(manifest.apkUrl, `https://geelyupdate.mq.lucadesign.uk/releases/${versionName}/${apkName}`);
   assert.equal(manifest.versionCode, versionCode);
+});
+
+test('parses private beta release paths only', () => {
+  const name = 'GeelyPassiveKey-v4.6.39-dev.640-640.apk';
+  const beta = parseBetaReleasePath(`/beta/releases/4.6.39-dev.640/${name}`);
+  assert.equal(beta.kind, 'apk');
+  assert.equal(beta.versionName, '4.6.39-dev.640');
+  assert.equal(parseBetaReleasePath(`/releases/4.6.39-dev.640/${name}`), null);
+  assert.equal(parseBetaReleasePath(`/beta/releases/4.6.39-dev.640/GeelyPassiveKey.apk`), null);
+});
+
+test('builds validated private beta manifests', () => {
+  const name = 'GeelyPassiveKey-v4.6.39-dev.640-640.apk';
+  const manifest = betaManifest({
+    versionName: '4.6.39-dev.640',
+    versionCode: 640,
+    apkName: name,
+    sha256: `sha256:${'b'.repeat(64)}`,
+    size: 360000
+  }, 'https://geelyupdate.mq.lucadesign.uk');
+  assert.equal(manifest.apkUrl, `https://geelyupdate.mq.lucadesign.uk/beta/releases/4.6.39-dev.640/${name}`);
+  assert.throws(() => betaManifest({
+    versionName: '4.6.39-dev.640',
+    versionCode: 640,
+    apkName: 'GeelyPassiveKey-v4.6.39-dev.999-999.apk',
+    sha256: `sha256:${'b'.repeat(64)}`,
+    size: 360000
+  }), /versionCode/);
+  assert.throws(() => betaManifest({
+    versionName: '4.6.39-dev.640',
+    versionCode: 640,
+    apkName: name,
+    sha256: 'sha256:123',
+    size: 360000
+  }), /sha256/);
+});
+
+test('normalizes beta uid allowlist', () => {
+  assert.equal(isBetaUid('GPK-EC54-FACD-A231-941F-B125'), true);
+  assert.equal(isBetaUid('gpk-ec54-facd-a231-941f-b125'), true);
+  assert.equal(isBetaUid('evil'), false);
+  assert.deepEqual(normalizeUidList('gpk-ec54-facd-a231-941f-b125, GPK-1111-2222-3333-4444-5555'), [
+    'GPK-EC54-FACD-A231-941F-B125',
+    'GPK-1111-2222-3333-4444-5555'
+  ]);
+  assert.deepEqual(normalizeUidList('not-a-uid'), []);
 });
 
 test('rejects foreign manifests and mismatched APK names', () => {

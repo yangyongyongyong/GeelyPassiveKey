@@ -9,8 +9,8 @@ import java.util.Set;
 /**
  * Wi-Fi 驻留暂停扫描策略（纯 Java）。
  *
- * 用户可指定多个 Wi-Fi：连接并稳定驻留后暂停 BLE 主扫描与系统代扫，
- * 仅保留周期性极短探测；离开 Wi-Fi、官方钥匙连接、待发车控或探测到本车时立即恢复。
+ * 用户可指定多个 Wi-Fi：连接并稳定驻留后把 BLE 扫描切到硬件过滤的低频档，
+ * 停掉系统代扫；离开 Wi-Fi、官方钥匙连接、待发车控或发现本车时立即恢复全速。
  * 定位与权限读取在 {@link WifiSsidReader}，本类不依赖 Android，便于单测。
  */
 final class WifiPausePolicy {
@@ -19,20 +19,6 @@ final class WifiPausePolicy {
     static final long WIFI_STABLE_BEFORE_PAUSE_MS = 20_000L;
     /** 距最近一次本车广播/GATT 信号至少 90 秒才允许暂停，防止在车旁停扫。 */
     static final long VEHICLE_QUIET_BEFORE_PAUSE_MS = 90_000L;
-    /** 每次安全探测只开 2.5 秒扫描，成本约为持续扫描的 8%。 */
-    static final long PROBE_DURATION_MS = 2_500L;
-    /** 亮屏时用户更可能走向车辆，缩短探测间隔。 */
-    static final long PROBE_INTERVAL_SCREEN_ON_MS = 15_000L;
-    /** 息屏时保持 30 秒一次的短探测，兼顾省电与走近车辆的可发现性。 */
-    static final long PROBE_INTERVAL_SCREEN_OFF_MS = 30_000L;
-    /**
-     * 「附近有指定 Wi-Fi」通道的探测间隔。
-     *
-     * 该通道判定的是「人在公司/家里，车不可能在附近」，误判代价是短暂漏检，
-     * 因此探测可以明显放慢，进一步省电；一旦官方连接、GATT、待发车控出现会立即恢复全速。
-     */
-    static final long NEARBY_PROBE_INTERVAL_SCREEN_ON_MS = 60_000L;
-    static final long NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS = 120_000L;
     /** 当前 Wi-Fi 名称最多每 10 秒重读一次；网络回调会立即触发刷新。 */
     static final long SSID_SAMPLE_INTERVAL_MS = 10_000L;
     /** 系统临时隐藏名称（脱敏/定位抖动/权限异常）时，最多再保留暂停 2 分钟。 */
@@ -145,32 +131,22 @@ final class WifiPausePolicy {
                 && nowMs - lastVehicleActivityAtMs >= VEHICLE_QUIET_BEFORE_PAUSE_MS;
     }
 
-    static long probeIntervalMs(boolean screenOn) {
-        return screenOn ? PROBE_INTERVAL_SCREEN_ON_MS : PROBE_INTERVAL_SCREEN_OFF_MS;
-    }
-
-    /** 暂停原因不同，探测节奏不同：附近判定允许更慢，连上已知网络保持原节奏。 */
-    static long probeIntervalMs(boolean screenOn, boolean byNearby) {
-        if (!byNearby) return probeIntervalMs(screenOn);
-        return screenOn ? NEARBY_PROBE_INTERVAL_SCREEN_ON_MS : NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS;
-    }
-
-    static boolean shouldProbe(boolean paused, long lastProbeAtMs, long nowMs,
-                               boolean screenOn, boolean forceProbe, boolean byNearby) {
-        if (!paused) return false;
-        if (forceProbe) return true;
-        if (lastProbeAtMs <= 0L) return true;
-        if (nowMs < lastProbeAtMs) return true;
-        return nowMs - lastProbeAtMs >= probeIntervalMs(screenOn, byNearby);
-    }
-
-    /** 暂停期间是否该发起一次短探测；亮屏/解锁可强制提前一次。 */
-    static boolean shouldProbe(boolean paused, long lastProbeAtMs, long nowMs,
-                               boolean screenOn, boolean forceProbe) {
-        if (!paused) return false;
-        if (forceProbe) return true;
-        if (lastProbeAtMs <= 0L) return true;
-        if (nowMs < lastProbeAtMs) return true;
-        return nowMs - lastProbeAtMs >= probeIntervalMs(screenOn);
+    /**
+     * 生成对外可见的暂停细分状态，供通知与界面立即区分“仍在名单内”和
+     * “已断开/已消失但处于宽限期”。
+     */
+    static String pauseStatus(boolean paused, boolean byConnected, boolean ssidMissing,
+                              boolean ssidExplicitDisconnect, boolean byNearby,
+                              boolean nearbyHit, boolean nearbyReadable) {
+        if (!paused) return "NONE";
+        if (byConnected) {
+            if (!ssidMissing) return "CONNECTED";
+            return ssidExplicitDisconnect ? "CONNECTED_DISCONNECTED" : "CONNECTED_UNREADABLE";
+        }
+        if (byNearby) {
+            if (!nearbyHit) return "NEARBY_LOST";
+            return nearbyReadable ? "NEARBY" : "NEARBY_UNREADABLE";
+        }
+        return "NONE";
     }
 }

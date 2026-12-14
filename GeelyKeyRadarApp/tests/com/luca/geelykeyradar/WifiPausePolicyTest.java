@@ -11,11 +11,10 @@ public final class WifiPausePolicyTest {
         requiresMatchingStableSsid();
         vehicleActivityBlocksPauseUntilQuiet();
         connectionsAndControlsBlockPause();
-        probeCadenceMatchesScreenState();
+        pauseStatusReflectsLossImmediately();
         transientSsidFailuresKeepPause();
         chargingDoesNotAffectScanPause();
         vehicleQuietGateBlocksNearbyMisjudgement();
-        nearbyProbeIsSlowerThanConnectedProbe();
         System.out.println("WifiPausePolicyTest passed");
     }
 
@@ -102,23 +101,6 @@ public final class WifiPausePolicyTest {
                 "正在唤醒官方端时不得停扫");
     }
 
-    private static void probeCadenceMatchesScreenState() {
-        long now = 9_000_000L;
-        check(WifiPausePolicy.probeIntervalMs(true) == WifiPausePolicy.PROBE_INTERVAL_SCREEN_ON_MS,
-                "亮屏探测间隔应更短");
-        check(WifiPausePolicy.probeIntervalMs(false) == WifiPausePolicy.PROBE_INTERVAL_SCREEN_OFF_MS,
-                "息屏探测间隔应更长");
-        check(WifiPausePolicy.shouldProbe(true, 0L, now, false, false),
-                "暂停后应尽快探测一次");
-        check(!WifiPausePolicy.shouldProbe(true, now - 1_000L, now, false, false),
-                "探测间隔未到不应重复开扫描");
-        check(WifiPausePolicy.shouldProbe(true, now - 1_000L, now, false, true),
-                "亮屏/解锁可强制提前探测");
-        check(!WifiPausePolicy.shouldProbe(false, 0L, now, true, true),
-                "未暂停时不应走探测路径");
-        check(PowerSavePolicy.NORMAL_TICK_INTERVAL_MS < WifiPausePolicy.PAUSED_TICK_INTERVAL_MS,
-                "暂停 tick 应慢于正常 tick 以省电");
-    }
 
     /** 一次 SSID 读失败不能立即退出暂停；持续失败才恢复全速扫描。 */
     private static void transientSsidFailuresKeepPause() {
@@ -187,29 +169,31 @@ public final class WifiPausePolicyTest {
                 "时间回拨时必须保守拒绝停扫");
     }
 
-    /** 附近通道允许更慢的探测节奏，已连接通道保持原节奏。 */
-    private static void nearbyProbeIsSlowerThanConnectedProbe() {
-        check(WifiPausePolicy.probeIntervalMs(true, true)
-                        == WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_ON_MS,
-                "附近通道亮屏探测间隔应为 60 秒");
-        check(WifiPausePolicy.probeIntervalMs(false, true)
-                        == WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS,
-                "附近通道息屏探测间隔应为 120 秒");
-        check(WifiPausePolicy.probeIntervalMs(true, false)
-                        == WifiPausePolicy.PROBE_INTERVAL_SCREEN_ON_MS,
-                "已连接通道仍用 15 秒");
-        check(WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS
-                        > WifiPausePolicy.PROBE_INTERVAL_SCREEN_OFF_MS,
-                "附近通道应比已连接通道更省电");
-        long now = 17_000_000L;
-        check(!WifiPausePolicy.shouldProbe(true, now - 30_000L, now, false, false, true),
-                "附近通道 30 秒时不应探测");
-        check(WifiPausePolicy.shouldProbe(true,
-                        now - WifiPausePolicy.NEARBY_PROBE_INTERVAL_SCREEN_OFF_MS,
-                        now, false, false, true),
-                "附近通道到达间隔后应探测");
-        check(WifiPausePolicy.shouldProbe(true, now - 1_000L, now, false, true, true),
-                "亮屏/解锁仍可强制提前探测");
+    /** Wi-Fi 断开/附近信号消失时，通知状态必须立刻变化，而不是等宽限期结束。 */
+    private static void pauseStatusReflectsLossImmediately() {
+        check("NONE".equals(WifiPausePolicy.pauseStatus(
+                        false, false, false, false, false, false, true)),
+                "未暂停时必须返回 NONE");
+        check("CONNECTED".equals(WifiPausePolicy.pauseStatus(
+                        true, true, false, false, false, false, true)),
+                "仍在指定 Wi-Fi 上时显示 CONNECTED");
+        check("CONNECTED_DISCONNECTED".equals(WifiPausePolicy.pauseStatus(
+                        true, true, true, true, false, false, true)),
+                "明确断开 Wi-Fi 时必须立即显示 CONNECTED_DISCONNECTED");
+        check("CONNECTED_UNREADABLE".equals(WifiPausePolicy.pauseStatus(
+                        true, true, true, false, false, false, true)),
+                "临时读不到名称时显示 CONNECTED_UNREADABLE");
+        check("NEARBY".equals(WifiPausePolicy.pauseStatus(
+                        true, false, false, false, true, true, true)),
+                "附近命中且可读时显示 NEARBY");
+        check("NEARBY_LOST".equals(WifiPausePolicy.pauseStatus(
+                        true, false, false, false, true, false, true)),
+                "附近信号消失时必须立即显示 NEARBY_LOST");
+        check("NEARBY_UNREADABLE".equals(WifiPausePolicy.pauseStatus(
+                        true, false, false, false, true, true, false)),
+                "附近采样失败时显示 NEARBY_UNREADABLE");
+        check(WifiPausePolicy.PAUSED_TICK_INTERVAL_MS > PowerSavePolicy.NORMAL_TICK_INTERVAL_MS,
+                "低频扫描 tick 应慢于正常 tick 以省电");
     }
 
     private static void check(boolean condition, String message) {

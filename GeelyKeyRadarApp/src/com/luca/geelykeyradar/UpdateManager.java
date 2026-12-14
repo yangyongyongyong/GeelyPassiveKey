@@ -55,6 +55,7 @@ final class UpdateManager {
     private static final String PREFS = "app_update_prefs";
     private static final String UPDATE_DIR = "updates";
     private static final String KEY_AUTO_ENABLED = "auto_enabled";
+    private static final String KEY_BETA_CHANNEL = "beta_channel";
     private static final String KEY_LAST_ATTEMPT_MS = "last_attempt_ms";
     private static final String KEY_LAST_SUCCESS_MS = "last_success_ms";
     private static final String KEY_STATUS = "status";
@@ -126,6 +127,34 @@ final class UpdateManager {
         DiagnosticLog.event("Update", enabled ? "AUTO_ENABLED" : "AUTO_DISABLED", "");
     }
 
+    /** 测试通道：只从私有 beta 源拉取，请求携带本机 GPK UID；默认关闭。 */
+    static boolean isBetaChannelEnabled(Context context) {
+        return context != null && prefs(context).getBoolean(KEY_BETA_CHANNEL, false);
+    }
+
+    static void setBetaChannelEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        prefs(app).edit()
+                .putBoolean(KEY_BETA_CHANNEL, enabled)
+                .putLong(KEY_LAST_ATTEMPT_MS, 0L)
+                .apply();
+        // 切换通道时清掉已下载的旧通道安装包，避免关掉测试通道后误装 beta。
+        clearDownloaded(app);
+        clearNotification(app);
+        setStatus(app, enabled
+                ? "测试通道已开启：每 2 分钟检查私有 beta 源"
+                : "测试通道已关闭：回到正式版更新源");
+        DiagnosticLog.event("Update", enabled ? "BETA_ENABLED" : "BETA_DISABLED", "");
+    }
+
+    private static String[] manifestUrls(Context context) {
+        if (isBetaChannelEnabled(context)) {
+            return new String[]{UpdatePolicy.BETA_MANIFEST_URL, UpdatePolicy.CLOUDFLARE_MANIFEST_URL};
+        }
+        return UPDATE_MANIFEST_URLS;
+    }
+
     static Snapshot snapshot(Context context) {
         Context app = context == null ? null : context.getApplicationContext();
         boolean auto = isAutoEnabled(app);
@@ -142,6 +171,9 @@ final class UpdateManager {
             status = statusText(app, ready, downloadedName, downloadedCode);
         }
         long last = app == null ? 0L : prefs(app).getLong(KEY_LAST_ATTEMPT_MS, 0L);
+        if (isBetaChannelEnabled(app)) {
+            status = status + "\n测试通道：开启（每 2 分钟检查私有 beta 源）";
+        }
         return new Snapshot(auto, checking, downloading, ready, downloadedCode,
                 downloadedName == null ? "" : downloadedName, last, status);
     }
@@ -152,7 +184,9 @@ final class UpdateManager {
         Context app = context.getApplicationContext();
         long now = System.currentTimeMillis();
         long last = prefs(app).getLong(KEY_LAST_ATTEMPT_MS, 0L);
-        if (!UpdatePolicy.isCheckDue(now, last, true)) return;
+        long interval = isBetaChannelEnabled(app)
+                ? UpdatePolicy.BETA_CHECK_INTERVAL_MS : UpdatePolicy.CHECK_INTERVAL_MS;
+        if (!UpdatePolicy.isCheckDue(now, last, true, interval)) return;
         if (!hasNetwork(app)) {
             setStatus(app, "等待网络：自动更新将在网络恢复后重试");
             return;
@@ -224,7 +258,10 @@ final class UpdateManager {
         downloading = false;
         long now = System.currentTimeMillis();
         prefs(app).edit().putLong(KEY_LAST_ATTEMPT_MS, now).apply();
-        setStatus(app, manual ? "正在手动检查 Cloudflare 更新服务…" : "正在进行每小时自动检查…");
+        boolean beta = isBetaChannelEnabled(app);
+        setStatus(app, manual
+                ? (beta ? "正在手动检查私有 beta 源…" : "正在手动检查 Cloudflare 更新服务…")
+                : (beta ? "正在自动检查私有 beta 源…" : "正在进行每小时自动检查…"));
         DiagnosticLog.event("Update", "CHECK_START", "manual=" + manual);
         EXECUTOR.execute(() -> runCheck(app, manual));
         return true;
@@ -237,7 +274,8 @@ final class UpdateManager {
             if (!UpdatePolicy.isNewer(asset.versionCode, installedCode)) {
                 clearDownloaded(app);
                 clearNotification(app);
-                setStatus(app, "已是最新版本：v" + installedVersionName(app)
+                setStatus(app, (isBetaChannelEnabled(app) ? "测试通道：没有更新的测试版"
+                        : "已是最新版本") + "：v" + installedVersionName(app)
                         + "（构建 " + installedCode + "）");
                 prefs(app).edit().putLong(KEY_LAST_SUCCESS_MS, System.currentTimeMillis()).apply();
                 DiagnosticLog.event("Update", "NO_UPDATE", "installed_code=" + installedCode
@@ -289,8 +327,9 @@ final class UpdateManager {
         UpdateException primary = null;
         UpdatePolicy.Asset best = null;
         String bestSource = "";
-        for (String manifestUrl : UPDATE_MANIFEST_URLS) {
-            String source = manifestUrl.startsWith(UpdatePolicy.CLOUDFLARE_ORIGIN) ? "cloudflare" : "github";
+        for (String manifestUrl : manifestUrls(app)) {
+            String source = UpdatePolicy.isBetaManifestUrl(manifestUrl) ? "beta"
+                    : manifestUrl.startsWith(UpdatePolicy.CLOUDFLARE_ORIGIN) ? "cloudflare" : "github";
             try {
                 UpdatePolicy.Asset candidate = fetchLatestAssetFrom(app, manifestUrl);
                 DiagnosticLog.event("Update", "MANIFEST_SOURCE_OK", "source=" + source
@@ -317,7 +356,8 @@ final class UpdateManager {
 
     /** 单个清单源必须经过域名、文件名、版本和 SHA 字段校验。 */
     private static UpdatePolicy.Asset fetchLatestAssetFrom(Context app, String manifestUrl) throws UpdateException {
-        if (!UpdatePolicy.isAllowedManifestUrl(manifestUrl)) {
+        boolean beta = UpdatePolicy.isBetaManifestUrl(manifestUrl);
+        if (!UpdatePolicy.isAllowedManifestUrl(manifestUrl, beta)) {
             throw new UpdateException("不支持的更新清单地址");
         }
         HttpURLConnection connection = null;
@@ -330,6 +370,9 @@ final class UpdateManager {
             connection.setInstanceFollowRedirects(true);
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("User-Agent", "GeelyPassiveKey/" + installedVersionName(app));
+            if (beta) {
+                connection.setRequestProperty("X-Geely-UID", DeviceUid.get(app));
+            }
             int code = connection.getResponseCode();
             if (code == 404) {
                 throw new UpdateException("更新源尚未上传 update.json，请等待发布完成");
@@ -352,8 +395,9 @@ final class UpdateManager {
             if (!asset.versionName.equals(manifestVersion) || asset.versionCode != manifestCode) {
                 throw new UpdateException("update.json 版本信息与 APK 文件名不一致");
             }
-            if (!UpdatePolicy.isAllowedAssetLocation(asset)) {
-                throw new UpdateException("update.json 下载地址不属于 Cloudflare 镜像或本项目 GitHub Release");
+            boolean betaAsset = UpdatePolicy.isBetaManifestUrl(manifestUrl);
+            if (!UpdatePolicy.isAllowedAssetLocation(asset, betaAsset)) {
+                throw new UpdateException("update.json 下载地址不属于当前更新通道");
             }
             return asset;
         } catch (UpdateException error) {
@@ -392,6 +436,9 @@ final class UpdateManager {
             connection.setReadTimeout(30000);
             connection.setInstanceFollowRedirects(true);
             connection.setRequestProperty("User-Agent", "GeelyPassiveKey/" + installedVersionName(app));
+            if (asset.downloadUrl.startsWith(UpdatePolicy.BETA_RELEASE_PREFIX)) {
+                connection.setRequestProperty("X-Geely-UID", DeviceUid.get(app));
+            }
             int code = connection.getResponseCode();
             if (code != 200) throw new UpdateException("APK 下载返回 HTTP " + code);
             try (InputStream input = new BufferedInputStream(connection.getInputStream());
@@ -610,11 +657,13 @@ final class UpdateManager {
             Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                     ? new Notification.Builder(context, CHANNEL_ID)
                     : new Notification.Builder(context);
+            boolean beta = isBetaChannelEnabled(context);
             builder.setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle("银河无感钥匙 v" + versionName)
+                    .setContentTitle("银河无感钥匙 v" + versionName + (beta ? "（测试版）" : ""))
                     .setContentText("新版本已下载，点此打开系统安装器")
                     .setStyle(new Notification.BigTextStyle().bigText(
                             "v" + versionName + "（构建 " + versionCode
+                                    + (beta ? "，测试通道" : "")
                                     + "）已下载并完成 SHA-256、包名和签名校验。点此安装。"))
                     .setContentIntent(pending)
                     .setAutoCancel(true)

@@ -8,6 +8,7 @@ public final class UpdatePolicyTest {
         selectsHighestVersionAcrossSources();
         sanitizesAndMatchesDigest();
         allowsOnlyCloudflareAndGithubAssets();
+        allowsPrivateBetaChannelOnlyWhenEnabled();
         System.out.println("UpdatePolicyTest passed");
     }
 
@@ -84,6 +85,39 @@ public final class UpdatePolicyTest {
         check(!UpdatePolicy.isAllowedManifestUrl("https://evil.example/update.json"),
                 "其他清单域名拒绝");
     }
+    private static void allowsPrivateBetaChannelOnlyWhenEnabled() {
+        String name = "GeelyPassiveKey-v4.6.39-dev.640-640.apk";
+        UpdatePolicy.Asset beta = UpdatePolicy.parseAsset(name,
+                UpdatePolicy.BETA_RELEASE_PREFIX + "4.6.39-dev.640/" + name,
+                "sha256:abc", 360000L);
+        check(beta != null, "beta 版本化 APK 应被识别");
+        check("4.6.39-dev.640".equals(beta.versionName) && beta.versionCode == 640,
+                "beta 版本名和构建号应正确解析");
+        check(UpdatePolicy.isAllowedAssetLocation(beta, true),
+                "测试通道允许私有 beta 下载地址");
+        check(!UpdatePolicy.isAllowedAssetLocation(beta, false),
+                "正式通道不得接受 beta 下载地址");
+        check(UpdatePolicy.isAllowedAssetLocation(UpdatePolicy.parseAsset(name,
+                UpdatePolicy.CLOUDFLARE_ORIGIN + "/releases/4.6.39-dev.640/" + name,
+                "sha256:abc", 360000L), false),
+                "正式通道仍允许 Cloudflare 稳定地址");
+        check(UpdatePolicy.isAllowedManifestUrl(UpdatePolicy.BETA_MANIFEST_URL, true),
+                "测试通道允许私有 beta 清单");
+        check(!UpdatePolicy.isAllowedManifestUrl(UpdatePolicy.BETA_MANIFEST_URL, false),
+                "正式通道不得访问 beta 清单");
+        check(!UpdatePolicy.isAllowedManifestUrl(UpdatePolicy.CLOUDFLARE_MANIFEST_URL, true),
+                "测试通道不得回落到未校验的其它清单");
+        long now = 10_000_000L;
+        check(UpdatePolicy.isCheckDue(now,
+                        now - UpdatePolicy.BETA_CHECK_INTERVAL_MS, true,
+                        UpdatePolicy.BETA_CHECK_INTERVAL_MS),
+                "测试通道每 2 分钟应检查");
+        check(!UpdatePolicy.isCheckDue(now,
+                        now - UpdatePolicy.BETA_CHECK_INTERVAL_MS + 1L, true,
+                        UpdatePolicy.BETA_CHECK_INTERVAL_MS),
+                "测试通道未满 2 分钟不重复检查");
+    }
+
     private static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }

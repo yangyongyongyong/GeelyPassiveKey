@@ -11,6 +11,15 @@
       "custom_domain": true
     }
   ],
+  // 私有 beta 清单/APK 存储。首次部署前执行：
+  //   npx wrangler kv namespace create BETA
+  // 将输出的 id 替换下面的占位值。
+  "kv_namespaces": [
+    {
+      "binding": "BETA",
+      "id": "e33bbe2b9abe4dc1b0a29c7fdb9c15d1"
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {
