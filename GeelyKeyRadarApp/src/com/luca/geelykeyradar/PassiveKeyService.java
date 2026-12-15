@@ -3561,13 +3561,28 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         raiseLockUnconfirmedAlert("NO_OFFICIAL_LOCK_CONFIRMATION", now);
     }
 
+    /** 上锁未确认提示里使用当前实际官方 App 名称，避免领克/几何用户被提示去开银河 App。 */
+    private String officialAppNameForAlert() {
+        String pkg = KeyNotificationBridgeService.getActiveOfficialPackage();
+        if (OfficialBrandPolicy.isOfficialPackage(pkg)) {
+            return OfficialBrandPolicy.shortAppNameForPackage(pkg);
+        }
+        OfficialBrandPolicy.Brand brand = activeProfile != null ? activeProfile.brand : garage.brandMode;
+        if (brand == OfficialBrandPolicy.Brand.CONSUMER) return "吉利汽车";
+        if (brand == OfficialBrandPolicy.Brand.GALAXY) return "银河";
+        if (brand == OfficialBrandPolicy.Brand.LYNKCO) return "领克";
+        if (brand == OfficialBrandPolicy.Brand.GEOMETRY) return "几何";
+        return "官方";
+    }
+
     private void raiseLockUnconfirmedAlert(String reason, long now) {
         lockUnconfirmedAlertUntilMs = now + LOCK_UNCONFIRMED_ALERT_MS;
         lockUnconfirmedReason = reason;
-        lastAction = "⚠ 上锁未确认，请在银河 App 手动锁车";
+        String appName = officialAppNameForAlert();
+        lastAction = "⚠ 上锁未确认，请在" + appName + " App 手动锁车";
         DiagnosticLog.event("Control", "LOCK_UNCONFIRMED_ALERT", "reason=" + reason
                 + " request_id=" + lockVerifyRequestId + " " + signalDiagnostic(now));
-        appendLog("⚠ 上锁未确认（" + reason + "），请在银河 App 手动锁车");
+        appendLog("⚠ 上锁未确认（" + reason + "），请在" + appName + " App 手动锁车");
         updateNotificationIfNeeded(true);
     }
 
@@ -5126,7 +5141,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         if (now < lockUnconfirmedAlertUntilMs) {
             // 上锁指令已交付但官方锁态未确认：优先让用户在离开前看到并手动补锁。
-            text = "⚠ 上锁未确认 · 请用银河 App 手动锁车";
+            text = "⚠ 上锁未确认 · 请用" + officialAppNameForAlert() + " App 手动锁车";
         }
         // 文案未变化时不再调用 notify。此前每 2 秒无脑重发，17 小时产生约 1.7 万次
         // NotificationManager 唤醒；仅保留 10 分钟一次的低频保活，防止极少数 ROM 回收常驻通知。

@@ -58,11 +58,14 @@ final class NotificationTextParser {
 
     static String parseLockHint(String text) {
         if (text == null || text.isEmpty()) return null;
-        if (text.contains("已上锁") || text.contains("已闭锁") || text.contains("已锁车")) {
-            return "LOCKED";
-        }
-        if (text.contains("已解锁") || text.contains("未上锁") || text.contains("未闭锁")) {
+        // 兼容领克/吉利/银河不同版本的通知文案：先判未锁/开锁，再判已锁/闭锁。
+        if (text.contains("已解锁") || text.contains("未上锁") || text.contains("未闭锁")
+                || text.contains("未锁定") || text.contains("未锁车") || text.contains("已开锁")) {
             return "UNLOCKED";
+        }
+        if (text.contains("已上锁") || text.contains("已闭锁") || text.contains("已锁车")
+                || text.contains("已锁定") || text.contains("已锁")) {
+            return "LOCKED";
         }
         return null;
     }

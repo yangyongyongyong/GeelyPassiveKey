@@ -49,6 +49,11 @@ public final class NotificationTextParserTest {
         check("行驶中".equals(NotificationTextParser.parseParkStatus("当前车辆行驶中")), "行驶状态");
         check("LOCKED".equals(NotificationTextParser.parseLockHint("车辆已闭锁")), "闭锁态");
         check("UNLOCKED".equals(NotificationTextParser.parseLockHint("车辆已解锁")), "解锁态");
+        check("LOCKED".equals(NotificationTextParser.parseLockHint("车辆已锁定")), "已锁定文案");
+        check("UNLOCKED".equals(NotificationTextParser.parseLockHint("车辆未锁定")), "未锁定文案");
+        check("LOCKED".equals(NotificationTextParser.parseLockHint("车辆已锁")), "已锁文案");
+        check("UNLOCKED".equals(NotificationTextParser.parseLockHint("车辆已开锁")), "已开锁文案");
+        check("UNLOCKED".equals(NotificationTextParser.parseLockHint("车辆未锁车")), "未锁车文案");
         check(NotificationTextParser.parseLockHint("数字钥匙已连接") == null, "连接状态不冒充锁态");
     }
 
