@@ -46,8 +46,6 @@ public final class PowerSavePolicyTest {
                         true, true, false, false, false, false, false,
                         start, start, start, afterThreshold) == PowerSavePolicy.AWAY_TICK_INTERVAL_MS,
                 "离车空闲后 tick 放宽到 3000ms");
-        check(PowerSavePolicy.widgetPollIntervalMs(true, true) == PowerSavePolicy.AWAY_WIDGET_POLL_MS,
-                "离车空闲后小组件轮询放宽到 5000ms");
     }
 
     private static void wakeEventsRestoreFullSpeedImmediately() {

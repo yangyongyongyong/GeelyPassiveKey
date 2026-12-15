@@ -30,8 +30,6 @@ final class PowerSavePolicy {
     static final long POWER_SAVE_WAKE_LOCK_NEAR_MS = 90 * 1000L;
     static final long NORMAL_WAKE_LOCK_BOOTSTRAP_MS = 45 * 1000L;
     static final long POWER_SAVE_WAKE_LOCK_BOOTSTRAP_MS = 10 * 1000L;
-    static final long NORMAL_WIDGET_POLL_MS = 1200L;
-    static final long AWAY_WIDGET_POLL_MS = 5000L;
 
     private PowerSavePolicy() {
     }
@@ -82,10 +80,6 @@ final class PowerSavePolicy {
 
     static long gattPollIntervalMs(boolean powerSaveEnabled, boolean driving) {
         return powerSaveEnabled && driving ? DRIVING_GATT_POLL_MS : NORMAL_GATT_POLL_MS;
-    }
-
-    static long widgetPollIntervalMs(boolean powerSaveEnabled, boolean awayIdle) {
-        return powerSaveEnabled && awayIdle ? AWAY_WIDGET_POLL_MS : NORMAL_WIDGET_POLL_MS;
     }
 
     static long wakeLockNearMs(boolean powerSaveEnabled) {

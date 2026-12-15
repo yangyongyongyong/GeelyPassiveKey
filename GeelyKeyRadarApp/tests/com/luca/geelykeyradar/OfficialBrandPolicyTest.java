@@ -114,12 +114,6 @@ public final class OfficialBrandPolicyTest {
         check(OfficialBrandPolicy.DK_BG_SERVICE_CLASS.equals(
                         OfficialBrandPolicy.dkServiceClassForPackage(OfficialBrandPolicy.PKG_LYNKCO)),
                 "领克应匹配 SNC DigitalKeyBgService");
-        check(OfficialBrandPolicy.supportsWidgetFallback(OfficialBrandPolicy.PKG_CONSUMER)
-                        && OfficialBrandPolicy.supportsWidgetFallback(OfficialBrandPolicy.PKG_GALAXY),
-                "吉利汽车与银河应保留官方小组件备用");
-        check(!OfficialBrandPolicy.supportsWidgetFallback(OfficialBrandPolicy.PKG_LYNKCO)
-                        && !OfficialBrandPolicy.supportsWidgetFallback(OfficialBrandPolicy.PKG_GEOMETRY),
-                "领克与几何不应误绑 WgProviderMiddle");
         check("领克".equals(OfficialBrandPolicy.shortAppNameForPackage(OfficialBrandPolicy.PKG_LYNKCO))
                         && "几何".equals(OfficialBrandPolicy.shortAppNameForPackage(OfficialBrandPolicy.PKG_GEOMETRY)),
                 "品牌简称映射正确");

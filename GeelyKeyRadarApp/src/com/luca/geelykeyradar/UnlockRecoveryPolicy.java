@@ -8,7 +8,7 @@ final class UnlockRecoveryPolicy {
     }
 
     /**
-     * 官方通知/小组件文本是当前唯一可信锁态来源。
+     * 官方通知文本是当前唯一可信锁态来源。
      * UNKNOWN、UNLOCKED、空值或过期 LOCKED 都不能作为补发第二次解锁的依据。
      */
     static boolean hasFreshConfirmedLock(String lockHint, long lockHintAtMs, long nowMs) {

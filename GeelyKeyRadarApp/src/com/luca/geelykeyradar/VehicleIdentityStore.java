@@ -41,7 +41,6 @@ final class VehicleIdentityStore {
     private static final String KEY_LOCK_DBM = "lock_dbm";
     private static final String KEY_LOCK_DWELL_MS = "lock_dwell_ms";
     private static final String KEY_CONNECT_DBM = "connect_dbm";
-    private static final String KEY_WIDGET_FALLBACK_ENABLED = "widget_fallback_enabled";
     private static final String KEY_POWER_SAVE_ENABLED = "power_save_mode_enabled";
     private static final String KEY_WIFI_PAUSE_ENABLED = "wifi_pause_scan_enabled";
     private static final String KEY_WIFI_PAUSE_SSIDS = "wifi_pause_scan_ssids";
@@ -504,16 +503,6 @@ final class VehicleIdentityStore {
     void setWifiNearbyBssids(Collection<String> bssids) {
         Set<String> normalized = WifiNearbyPresence.sanitizeBssids(bssids);
         prefs.edit().putStringSet(KEY_WIFI_NEARBY_BSSIDS, new LinkedHashSet<>(normalized)).apply();
-    }
-
-    /** 官方小组件备用控制默认关闭，必须由用户在设置页显式启用。 */
-    boolean isWidgetFallbackEnabled() {
-        return prefs.getBoolean(KEY_WIDGET_FALLBACK_ENABLED, false);
-    }
-
-    /** 保存官方小组件备用控制开关，不改变四项触发参数。 */
-    void setWidgetFallbackEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_WIDGET_FALLBACK_ENABLED, enabled).apply();
     }
 
     /** 车多时使用 STICKY 匹配，默认关闭，仅用于 A/B。 */

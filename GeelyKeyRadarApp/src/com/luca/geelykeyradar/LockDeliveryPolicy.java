@@ -44,7 +44,7 @@ final class LockDeliveryPolicy {
      * 旧通知 token 的自动复核必须避免“重复上锁”：
      * - 历史缓存 token 本来就没有可用的当前按钮，允许复核一次；
      * - 当前 View token 只有官方锁态明确为 UNLOCKED（仍确认未锁）时才复核；
-     * - 锁态 UNKNOWN（小组件未启用/未确认）时绝不自动补发，只发一次并提示手动确认。
+     * - 锁态 UNKNOWN（未确认）时绝不自动补发，只发一次并提示手动确认。
      * 车辆网络离线时官方锁态可能延迟，盲目复核会把已成功的上锁再发一次。
      */
     static boolean shouldScheduleRetry(PassiveKeyLogic.Action action, boolean delivered,

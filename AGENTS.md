@@ -124,7 +124,7 @@ PY
   - `GET/POST /admin/beta`：Bearer `ADMIN_TOKEN`
   - `BETA_CLIENT_TOKEN` 不在公开仓库/公开 APK 里；用户首次开启测试通道时从 `~/.geely-beta.env` 粘贴到 App。即使 UID 泄露，没有令牌也拿不到 beta。
 - App：维护 → **测试通道**；首次开启会要求粘贴访问令牌，之后每 2 分钟检查 beta 源，也可点“立即检查更新”。
-- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.42-min / 644`，beta 由 `beta-publish.sh` 自动取 max(正式, 上次 beta)+1（下一个为 643）。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
+- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.43-min / 646`，beta 由 `beta-publish.sh` 自动取 max(正式, 上次 beta)+1（下一个为 643）。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
 - beta APK 仍必须用同一签名证书；`UpdateManager` 安装前校验 SHA-256、包名、versionCode 和签名。
 
 ## 5. 当前关键设计（避免回退）
@@ -132,7 +132,8 @@ PY
 - **Wi-Fi 驻留不彻底停扫**：已连接通道用 `SCAN_MODE_BALANCED`，附近通道用 `SCAN_MODE_LOW_POWER`，保留本车硬件过滤；发现本车/官方连接/待发车控立即切回全速。禁止改回“完全停扫 + 定时探测”，那会导致息屏靠近罚站。
 - 驻留期间停掉 PendingIntent 系统代扫；主低频扫描每 5 分钟重建一次；保留近距传感器用于口袋遮挡补偿。
 - 通知栏在 Wi-Fi 断开/附近信号消失的宽限期内立即显示“即将恢复全速扫描”，不要一直显示“Wi-Fi 驻留省电”。
-- 上锁使用旧官方通知 token 有风险：通知快照 >60 秒时优先走新鲜官方小组件；旧通知也做一次 6 秒复核；未确认时通知提示手动锁车。`插线禁控` 只拦解闭锁命令，不停止 BLE 扫描。
+- 官方小组件备用通道已整体移除（UI、绑定、token、锁态读取全部删除）；车锁状态与车控只使用官方通知栏。地库网络差时小组件状态经常与车辆不一致，禁止重新引入。
+- 上锁使用旧官方通知 token 有风险：历史缓存 token 或官方锁态明确 `UNLOCKED` 时才允许 6 秒复核；`LOCKED`/`UNKNOWN` 时只发一次并提示手动锁车，避免重复上锁。`插线禁控` 只拦解闭锁命令，不停止 BLE 扫描。
 - `UpdatePolicy` 只允许正式 Cloudflare/GitHub 地址和（开启测试通道时的）Worker `/beta/` 地址；不要放宽到任意域名。
 
 ## 6. 日志与诊断

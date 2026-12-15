@@ -43,8 +43,6 @@ final class OfficialBrandPolicy {
     static final String DK_BG_SERVICE_CLASS = "com.geely.snc.digitalkey.base.service.DigitalKeyBgService";
     static final String DK_LEGACY_SERVICE_CLASS = "com.base.bluetooth.dk.service.DigtalKeyService";
 
-    static final String WIDGET_PROVIDER_GALAXY = "com.geely.galaxy.car.weight.appwidget.WgProviderMiddle";
-    static final String WIDGET_PROVIDER_CONSUMER = "com.geely.consumer.carcontrol.widget.appwidget.Wg_Middle";
 
     static final List<ModelPreset> PRESETS = Collections.unmodifiableList(Arrays.asList(
             new ModelPreset(Brand.CONSUMER, "星越L"),
@@ -118,18 +116,6 @@ final class OfficialBrandPolicy {
 
     static String dkServiceClassForPackage(String pkg) {
         return PKG_GEOMETRY.equals(pkg) ? DK_LEGACY_SERVICE_CLASS : DK_BG_SERVICE_CLASS;
-    }
-
-    static boolean supportsWidgetFallback(Brand brand) {
-        return brand == Brand.CONSUMER || brand == Brand.GALAXY;
-    }
-
-    static boolean supportsWidgetFallback(String pkg) {
-        return PKG_CONSUMER.equals(pkg) || PKG_GALAXY.equals(pkg);
-    }
-
-    static String widgetProviderForPackage(String pkg) {
-        return PKG_CONSUMER.equals(pkg) ? WIDGET_PROVIDER_CONSUMER : WIDGET_PROVIDER_GALAXY;
     }
 
     static String displayNameForBrand(Brand brand) {

@@ -35,8 +35,6 @@ final class LiveActivity {
         CONNECTING_OFFICIAL,
         WAITING_AUTH,
         WAITING_UNLOCK_BUTTON,
-        WAITING_WIDGET_TOKEN,
-        WAITING_WIDGET_STATE,
         CONNECTING_GATT,
         PREPARING_UNLOCK,
         PREPARING_LOCK,
@@ -74,8 +72,6 @@ final class LiveActivity {
         boolean signalFresh;
         boolean pendingUnlock;
         boolean pendingLock;
-        boolean widgetFallbackEnabled;
-        boolean widgetReady;
         int rssi = -127;
         float connectDbm = PassiveKeyDefaults.CONNECT_DBM;
         long wakeAgeMs = -1L;
@@ -88,8 +84,6 @@ final class LiveActivity {
         PassiveKeyLogic.Action dispatchAction = PassiveKeyLogic.Action.NONE;
         String lastControlResult = "NONE";
         String lastControlSource = "NONE";
-        String widgetStatus = "";
-        String widgetDiagnostic = "";
         String pendingWaitReason = "";
         String sampleDecision = "";
         String zone = "";
@@ -130,27 +124,11 @@ final class LiveActivity {
                     "打开蓝牙后才能发现车辆", Tone.WARNING);
         }
         if (!value.notificationAccess) {
-            if (value.widgetFallbackEnabled) {
-                return result(Stage.NOTIFICATION_ACCESS, "备用", "通知使用权不可用，小组件备用受限",
-                        "只有官方锁态新鲜时才能用小组件；建议到维护页修复通知监听", Tone.WARNING);
-            }
             return result(Stage.NOTIFICATION_ACCESS, "权限", "缺少通知使用权",
                     "需要读取银河通知按钮才能发送解锁或上锁", Tone.ERROR);
         }
         if (!value.listenerConnected) {
             boolean needsUserToggle = value.listenerDownMs >= NotificationRecoveryPolicy.USER_ACTION_AFTER_MS;
-            if (value.widgetFallbackEnabled) {
-                if (needsUserToggle) {
-                    return result(Stage.LISTENER_RECONNECTING, "需重开", "通知桥接已掉线，小组件备用待命",
-                            value.widgetReady
-                                    ? "系统回收了通知监听；小组件 token 已捕获，点此前往重开通知使用权"
-                                    : "系统回收了通知监听；等待小组件 token，建议点此重开通知使用权", Tone.WARNING);
-                }
-                return result(Stage.LISTENER_RECONNECTING, "备用", "通知桥接正在重连，小组件备用待命",
-                        value.widgetReady
-                                ? "小组件 token 已捕获；仍需新鲜锁态且目标相反才会单次发送"
-                                : "正在等待官方小组件 token；未就绪不会发送备用控制", Tone.WARNING);
-            }
             if (needsUserToggle) {
                 return result(Stage.LISTENER_RECONNECTING, "需重开", "通知桥接已掉线，请重开关通知使用权",
                         "系统回收了通知监听（ColorOS/HyperOS 常见）；点此打开权限页关闭再开启", Tone.ERROR);
@@ -196,9 +174,7 @@ final class LiveActivity {
                 if (value.systemCarConnectedNoNotification) {
                     return result(Stage.WAITING_AUTH, "缺通知",
                             "蓝牙已连到车，未收到" + safeApp(value.officialAppName) + "常驻通知",
-                            value.widgetFallbackEnabled && value.widgetReady
-                                    ? "可改用小组件备用，或开启" + safeApp(value.officialAppName) + "通知权限与后台保活"
-                                    : "请在系统开启" + safeApp(value.officialAppName) + "通知权限与后台保活，或启用小组件备用",
+                            "请在系统开启" + safeApp(value.officialAppName) + "通知权限与后台保活",
                             Tone.WARNING);
                 }
                 return value.aclRecent
@@ -209,17 +185,7 @@ final class LiveActivity {
             }
             if ("WAIT_BUTTON".equals(value.pendingWaitReason)) {
                 return result(Stage.WAITING_UNLOCK_BUTTON, "就绪", "银河已连接，正在等待解锁按钮",
-                        "正在补扫官方通知；一直无按钮时可重开官方 App 通知或启用小组件备用", Tone.WARNING);
-            }
-            if ("WAIT_WIDGET_TOKEN".equals(value.pendingWaitReason)) {
-                return result(Stage.WAITING_WIDGET_TOKEN, "备用", "银河已连接，等待小组件 token",
-                        value.widgetStatus == null || value.widgetStatus.isEmpty()
-                                ? "通知按钮暂不可用，正在等待官方小组件车锁 token" : value.widgetStatus,
-                        Tone.PROGRESS);
-            }
-            if ("WAIT_WIDGET_STATE".equals(value.pendingWaitReason)) {
-                return result(Stage.WAITING_WIDGET_STATE, "锁态", "小组件备用等待新鲜车锁状态",
-                        "为防止 LOCK 切换反向执行，锁态未知或超过 45 秒时不会发送", Tone.WARNING);
+                        "正在补扫官方通知；一直无按钮时可重开官方 App 通知", Tone.WARNING);
             }
             if (!value.gattConnected) {
                 return result(Stage.CONNECTING_GATT, "测距", "银河已连接，正在建立测距通道",
@@ -229,25 +195,13 @@ final class LiveActivity {
                     "距离条件已满足，准备交给银河执行", Tone.PROGRESS);
         }
         if (value.pendingLock) {
-            if ("WAIT_WIDGET_STATE".equals(value.pendingWaitReason)) {
-                return result(Stage.WAITING_WIDGET_STATE, "锁态", "小组件备用等待新鲜车锁状态",
-                        "通知按钮不可用；锁态未知或过期时不会发送切换指令", Tone.WARNING);
-            }
-            if ("WAIT_WIDGET_TOKEN".equals(value.pendingWaitReason)) {
-                return result(Stage.WAITING_WIDGET_TOKEN, "备用", "正在等待官方小组件 token",
-                        value.widgetStatus == null || value.widgetStatus.isEmpty()
-                                ? "通知按钮暂不可用，正在等待官方小组件车锁 token" : value.widgetStatus,
-                        Tone.PROGRESS);
-            }
             return result(Stage.PREPARING_LOCK, "上锁", "正在准备上锁指令",
                     "正在复核远离证据和官方通知按钮", Tone.PROGRESS);
         }
         if (!value.geelyConnected && value.systemCarConnectedNoNotification) {
             return result(Stage.WAITING_AUTH, "缺通知",
                     "蓝牙已连到车，未收到" + safeApp(value.officialAppName) + "常驻通知",
-                    value.widgetFallbackEnabled && value.widgetReady
-                            ? "小组件备用已就绪；建议同时开启" + safeApp(value.officialAppName) + "通知权限与后台保活"
-                            : "请在系统设置开启" + safeApp(value.officialAppName) + "的通知权限与后台保活，或启用小组件备用",
+                    "请在系统设置开启" + safeApp(value.officialAppName) + "的通知权限与后台保活",
                     Tone.WARNING);
         }
         if (value.wakeActive || (value.wakeAgeMs >= 0L && value.wakeAgeMs <= WAKE_VISIBLE_MS)) {
@@ -409,7 +363,6 @@ final class LiveActivity {
     }
 
     private static String sourceText(String source) {
-        if ("WIDGET".equals(source) || "WIDGET_FALLBACK".equals(source)) return "官方小组件备用通道";
         if ("NOTIFICATION_FALLBACK".equals(source)) return "官方通知缓存按钮";
         return "银河官方通知按钮";
     }

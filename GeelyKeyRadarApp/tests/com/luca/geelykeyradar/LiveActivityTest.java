@@ -7,7 +7,6 @@ public final class LiveActivityTest {
         idleAndDiscovery();
         wakeAndAuthentication();
         pendingAndSending();
-        widgetFallbackStates();
         connectedMonitoringAndDeparture();
         safetyBlocksTakePriority();
         tracePreservesShortStages();
@@ -54,8 +53,8 @@ public final class LiveActivityTest {
         input.pendingWaitReason = "WAIT_BUTTON";
         LiveActivity.Result waitingButton = LiveActivity.resolve(input);
         check(waitingButton.stage == LiveActivity.Stage.WAITING_UNLOCK_BUTTON
-                        && waitingButton.detail.contains("小组件备用"),
-                "官方在线但按钮未就绪时显示补扫与备用引导");
+                        && waitingButton.detail.contains("补扫官方通知"),
+                "官方在线但按钮未就绪时显示补扫引导");
 
         input.dispatchAgeMs = 100L;
         input.dispatchAction = PassiveKeyLogic.Action.UNLOCK;
@@ -98,31 +97,6 @@ public final class LiveActivityTest {
         LiveActivity.Result departure = LiveActivity.resolve(input);
         check(departure.stage == LiveActivity.Stage.CONFIRMING_DEPARTURE
                 && departure.detail.contains("1.0 / 2.0"), "远场驻留显示确认进度");
-    }
-
-    private static void widgetFallbackStates() {
-        LiveActivity.Input input = new LiveActivity.Input();
-        input.listenerConnected = false;
-        input.widgetFallbackEnabled = true;
-        LiveActivity.Result fallback = LiveActivity.resolve(input);
-        check(fallback.stage == LiveActivity.Stage.LISTENER_RECONNECTING
-                && fallback.title.contains("小组件备用"), "通知掉绑但启用Widget时显示受限备用状态");
-
-        input = new LiveActivity.Input();
-        input.pendingUnlock = true;
-        input.geelyConnected = true;
-        input.gattConnected = true;
-        input.widgetFallbackEnabled = true;
-        input.pendingWaitReason = "WAIT_WIDGET_STATE";
-        LiveActivity.Result stale = LiveActivity.resolve(input);
-        check(stale.stage == LiveActivity.Stage.WAITING_WIDGET_STATE
-                && stale.tone == LiveActivity.Tone.WARNING, "Widget锁态未知或过期时明确等待");
-
-        input.pendingWaitReason = "WAIT_WIDGET_TOKEN";
-        input.widgetStatus = "等待官方车锁控件";
-        LiveActivity.Result token = LiveActivity.resolve(input);
-        check(token.stage == LiveActivity.Stage.WAITING_WIDGET_TOKEN
-                && token.detail.contains("等待官方车锁控件"), "Widget token缺失时显示真实桥接状态");
     }
 
     private static void safetyBlocksTakePriority() {
@@ -204,13 +178,6 @@ public final class LiveActivityTest {
                 && res.title.contains("重开关通知使用权"),
                 "通知监听长期失联时应明确提示用户重开关通知使用权");
 
-        input.widgetFallbackEnabled = true;
-        input.widgetReady = true;
-        LiveActivity.Result withWidget = LiveActivity.resolve(input);
-        check(withWidget.stage == LiveActivity.Stage.LISTENER_RECONNECTING
-                && withWidget.tone == LiveActivity.Tone.WARNING
-                && withWidget.detail.contains("重开通知使用权"),
-                "启用小组件备用时也应提示重开通知使用权并标明小组件备用");
     }
 
     private static void systemCarConnectedWithoutOfficialNotificationPromptsUser() {

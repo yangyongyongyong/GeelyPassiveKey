@@ -81,20 +81,6 @@ final class OfficialTarget {
         return resolvePackage(context, garage.brandMode, vehicleBrand);
     }
 
-    /** 小组件备用仅支持吉利汽车与银河 App；AUTO 模式下若当前主包不支持，优先回退到已安装的吉利汽车或银河。 */
-    static String resolveWidgetPackage(Context context) {
-        String configured = resolveConfiguredPackage(context);
-        if (OfficialBrandPolicy.supportsWidgetFallback(configured)) return configured;
-        if (context != null) {
-            VehicleGarage garage = new VehicleIdentityStore(context).loadGarage();
-            if (garage.brandMode == OfficialBrandPolicy.Brand.AUTO) {
-                if (isConsumerInstalled(context)) return OfficialBrandPolicy.PKG_CONSUMER;
-                if (isGalaxyInstalled(context)) return OfficialBrandPolicy.PKG_GALAXY;
-            }
-        }
-        return configured;
-    }
-
     static String displayName(Context context, OfficialBrandPolicy.Brand userMode,
                               OfficialBrandPolicy.Brand vehicleBrand) {
         if (!isAnyInstalled(context)) {

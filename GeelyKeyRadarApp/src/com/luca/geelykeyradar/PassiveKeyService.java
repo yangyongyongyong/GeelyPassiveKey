@@ -129,7 +129,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private int lockDeliveryRetryRequestId = 0;
     private String lockDeliveryRetryReason = "";
     private boolean lockDeliveryRetryCached = false;
-    /** 小组件上锁或通知复核后，等待官方锁态回执的最后检查时刻。 */
+    /** 通知复核后等待官方锁态回执的最后检查时刻。 */
     private volatile long lockVerifyAtMs = 0L;
     private volatile int lockVerifyRequestId = 0;
     private volatile long lockUnconfirmedAlertUntilMs = 0L;
@@ -439,13 +439,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         public String source = "";
         public String authObserver = "";
         public String buttonDiag = "";
-        public boolean widgetFallbackEnabled;
-        public boolean widgetReady;
-        public String widgetStatus = "";
-        public String widgetDiagnostic = "";
-        public String widgetLockHint = "";
-        public String widgetLockHintSource = "";
-        public long widgetLockHintAgeMs = -1L;
         public String learningMessage = "";
         public String learningSource = "";
         public String manualControlMessage = "";
@@ -561,7 +554,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         KeyNotificationBridgeService.setControlContext(this);
         KeyNotificationBridgeService.markGattAuthReady(false);
         if (serviceEnabled) {
-            WidgetTokenBridge.start(this);
             ServiceWatchdogReceiver.schedule(this);
             GeelyBridge.bindKeepAlive(this, garage.brandMode);
             KeyNotificationBridgeService.ensureRebound(this);
@@ -569,7 +561,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             DailyActiveReporter.maybeReport(this);
             startBleScan();
         } else {
-            WidgetTokenBridge.stop();
             lastZone = "无感进出服务已关闭";
             lastAction = "服务已由总开关暂停";
         }
@@ -614,7 +605,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         clearGattAuthObservation("service_destroy", false);
         serviceEnabled = false;
         KeyNotificationBridgeService.clearStateListener(notificationStateListener);
-        WidgetTokenBridge.stop();
         running = false;
         instance = null;
         unregisterWifiNetworkCallback();
@@ -732,9 +722,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 : isChargingBlocked() ? "已插数据线/充电线，禁控保护中；拔线后再测试"
                 : isDriving(now) ? "车辆行驶中，禁止手动测试"
                 : (!KeyNotificationBridgeService.isListenerConnected()
-                ? (identityStore.isWidgetFallbackEnabled()
-                ? "通知监听未绑定；官方小组件备用仅在 token 已捕获且锁态新鲜时可用"
-                : "系统已解绑通知监听，请点下方“修复通知监听”")
+                ? "系统已解绑通知监听，请点下方“修复通知监听”"
                 : lastManualControlMessage);
         status.unlockDbm = unlockDbm;
         status.lockDbm = lockDbm;
@@ -798,14 +786,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         status.buttonDiag = KeyNotificationBridgeService.getLastButtonCaptureDiag();
         status.learningSource = identityStore.getLearningSource();
         status.learningMessage = learningMessage();
-        status.widgetFallbackEnabled = identityStore.isWidgetFallbackEnabled();
-        status.widgetReady = WidgetTokenBridge.hasLockToken();
-        status.widgetStatus = WidgetTokenBridge.getStatusText();
-        status.widgetDiagnostic = WidgetTokenBridge.getLastDiagnostic();
-        status.widgetLockHint = currentLockHint();
-        status.widgetLockHintSource = currentLockHintSource();
-        status.widgetLockHintAgeMs = currentLockHintAtMs() == 0L
-                ? -1L : Math.max(0L, now - currentLockHintAtMs());
         return status;
     }
 
@@ -993,9 +973,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 + "\n" + gattDiagnostic(now)
                 + " gatt_baseline_count=" + gattBaselineAddresses.size()
                 + "\n" + KeyNotificationBridgeService.diagnosticSnapshot(now)
-                + "\nwidget=" + WidgetTokenBridge.getStatusText()
-                + " widget_diag=" + WidgetTokenBridge.getLastDiagnostic()
-                + " widget_token_age_ms=" + WidgetTokenBridge.getLockTokenAgeMs(now)
+
                 + " widget_lock_hint=" + currentLockHint()
                 + " widget_lock_source=" + currentLockHintSource()
                 + " last_control_source=" + lastControlSource
@@ -1063,8 +1041,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             lastManualControlMessage = label + sourceLabel(outcome.source)
                     + "发送结果不确定，不会重发，请核实车锁";
         } else {
-            lastManualControlMessage = label + "未发送：通知按钮和官方小组件 token 均不可用"
-                    + widgetReasonSuffix(action, now);
+            lastManualControlMessage = label + "未发送：官方通知按钮不可用";
         }
         lastAction = lastManualControlMessage;
         DiagnosticLog.event("Control", "MANUAL_RESULT", "manual_req_id=" + sequence + " action=" + action
@@ -1088,9 +1065,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (!GeelyBridge.isTargetInstalled(this, garage.brandMode, manualCarBrand)) {
             return "请先安装" + OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
         }
-        WidgetTokenPolicy.Route route = isOfficialConnected()
-                ? controlRoute(action, now) : WidgetTokenPolicy.Route.NONE;
-        if (route != WidgetTokenPolicy.Route.NONE) {
+        if (isOfficialConnected() && KeyNotificationBridgeService.hasControlIntent(action)) {
             if (now < nextManualControlAtMs) return "操作过于频繁，请等待两秒后重试";
             return "";
         }
@@ -1108,7 +1083,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             if (isSystemCarConnectedWithoutOfficialNotification(now)) {
                 String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
                 return "蓝牙已连到车，但未收到" + officialName
-                        + "常驻通知：请去系统开启" + officialName + "的通知权限与后台保活，或开启小组件备用";
+                        + "常驻通知：请去系统开启" + officialName + "的通知权限与后台保活";
             }
             String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
             return "通知监听已连接，但尚未读到" + officialName + "钥匙通知；请保持官方端连接并稍后重试";
@@ -1118,78 +1093,29 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
             return officialName + "蓝牙钥匙未连接，请先在" + officialName + "连接车辆";
         }
-        if (identityStore.isWidgetFallbackEnabled()) {
-            String widgetReason = widgetRouteReason(action, now);
-            String display = WidgetTokenPolicy.displayReason(widgetReason);
-            if (!display.isEmpty()) return "官方小组件备用控制暂不可用：" + display;
-        }
         if (!KeyNotificationBridgeService.hasControlIntent(action)) return "未找到对应的银河通知按钮";
         if (now < nextManualControlAtMs) return "操作过于频繁，请等待两秒后重试";
         return "";
     }
 
-    /** 通知文字与官方小组件图标都可能提供锁态，取时间更新鲜的一份。 */
+    /** 车锁状态只使用官方通知文字，不再读取小组件图标。 */
     private String currentLockHint() {
-        long notificationAt = KeyNotificationBridgeService.getLastObservedLockHintAtMs();
-        long widgetAt = WidgetTokenBridge.getObservedLockHintAtMs();
-        String widgetHint = WidgetTokenBridge.getObservedLockHint();
-        if (widgetAt > notificationAt && !widgetHint.isEmpty()) {
-            return widgetHint;
-        }
         return KeyNotificationBridgeService.getLastObservedLockHint();
     }
 
     private long currentLockHintAtMs() {
-        return Math.max(KeyNotificationBridgeService.getLastObservedLockHintAtMs(),
-                WidgetTokenBridge.getObservedLockHintAtMs());
+        return KeyNotificationBridgeService.getLastObservedLockHintAtMs();
     }
 
     private String currentLockHintSource() {
-        long notificationAt = KeyNotificationBridgeService.getLastObservedLockHintAtMs();
-        long widgetAt = WidgetTokenBridge.getObservedLockHintAtMs();
-        return widgetAt > notificationAt && !WidgetTokenBridge.getObservedLockHint().isEmpty()
-                ? "WIDGET" : notificationAt > 0L ? "NOTIFICATION" : "NONE";
-    }
-
-    /** 选择唯一车控 token 源；通知 token 永远优先于可选的小组件。 */
-    private WidgetTokenPolicy.Route controlRoute(PassiveKeyLogic.Action action, long now) {
-        String lockHint = currentLockHint();
-        long lockHintAt = currentLockHintAtMs();
-        boolean widgetEnabled = identityStore != null && identityStore.isWidgetFallbackEnabled();
-        return WidgetTokenPolicy.selectRoute(action,
-                KeyNotificationBridgeService.hasControlIntent(action),
-                widgetEnabled, WidgetTokenBridge.hasLockToken(), lockHint, lockHintAt, now);
-    }
-
-    /** 只有通知 token 不可用时才返回 Widget 缺失/锁态拒绝原因。 */
-    private String widgetRouteReason(PassiveKeyLogic.Action action, long now) {
-        boolean widgetEnabled = identityStore != null && identityStore.isWidgetFallbackEnabled();
-        return WidgetTokenPolicy.routeReason(action, false, widgetEnabled,
-                WidgetTokenBridge.hasLockToken(),
-                currentLockHint(), currentLockHintAtMs(), now);
-    }
-
-    /** 自动请求等待时把具体 token 原因暴露给顶部实时状态。 */
-    private String pendingWaitReasonFor(PassiveKeyLogic.Action action, long now) {
-        if (KeyNotificationBridgeService.hasControlIntent(action)) return "WAIT_BUTTON";
-        if (identityStore == null || !identityStore.isWidgetFallbackEnabled()) return "WAIT_BUTTON";
-        String reason = widgetRouteReason(action, now);
-        if ("WIDGET_TOKEN_MISSING".equals(reason)) return "WAIT_WIDGET_TOKEN";
-        return "WAIT_WIDGET_STATE";
+        return KeyNotificationBridgeService.getLastObservedLockHintAtMs() > 0L
+                ? "NOTIFICATION" : "NONE";
     }
 
     private static String sourceLabel(String source) {
-        if ("WIDGET".equals(source) || "WIDGET_FALLBACK".equals(source)) return "（官方小组件）";
         if ("NOTIFICATION".equals(source)) return "（官方通知）";
         if ("NOTIFICATION_FALLBACK".equals(source)) return "（官方通知缓存）";
         return "";
-    }
-
-    private String widgetReasonSuffix(PassiveKeyLogic.Action action, long now) {
-        if (identityStore == null || !identityStore.isWidgetFallbackEnabled()) return "";
-        String reason = widgetRouteReason(action, now);
-        String display = WidgetTokenPolicy.displayReason(reason);
-        return display.isEmpty() ? "" : "（" + display + "）";
     }
 
     /** 更新解锁开关并立即撤销对应待发请求。 */
@@ -1240,7 +1166,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             GeelyBridge.bindKeepAlive(this, garage.brandMode);
             syncProximityListener(now);
             syncScanPowerModeIfNeeded(now, !enabled);
-            WidgetTokenBridge.setPowerSaveState(enabled, isAwayIdleState(now));
         }
         DiagnosticLog.event("Power", "POWER_SAVE_SET", "enabled=" + enabled);
         appendLog("智能省电模式: " + (enabled ? "开（离车息屏自动降频，见车/亮屏秒恢复）" : "关（标准全速）"));
@@ -1680,7 +1605,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             lastZone = "不在车辆附近 (无信号)";
             appendLog("✓ 已开启无感进出总开关，恢复 BLE 扫描与自动解闭锁");
             syncProximityListener(SystemClock.elapsedRealtime());
-            WidgetTokenBridge.start(this);
             GeelyBridge.bindKeepAlive(this);
             ServiceWatchdogReceiver.schedule(this);
             KeyNotificationBridgeService.ensureRebound(this);
@@ -1694,7 +1618,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             lockUnconfirmedReason = "";
             lockVerifyAtMs = 0L;
             lockVerifyRequestId = 0;
-            WidgetTokenBridge.stop();
             ServiceWatchdogReceiver.cancel(this);
             stopBleScan();
             continuousScanStartedAtWallMs = 0L;
@@ -1745,10 +1668,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         syncGarageFromStore(resetSession);
         if (serviceEnabled) {
             GeelyBridge.bindKeepAlive(this, garage.brandMode);
-            if (identityStore.isWidgetFallbackEnabled()) {
-                WidgetTokenBridge.stop();
-                WidgetTokenBridge.start(this);
-            }
             stopBleScan();
             startBleScan();
         }
@@ -3300,20 +3219,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
 
     /**
      * 单次执行解锁或上锁：通知快照新鲜时优先通知；快照过期（常见于官方通知只在
-     * 连接时发布、之后状态变化不重新发布）时优先使用仍然新鲜的官方小组件 token。
+     * 连接时发布、之后状态变化不重新发布）时通过 6 秒复核处理旧通知 token。
      * 任一通道明确未发送才回退另一通道；UNKNOWN 绝不回退，避免双发造成反向车控。
      */
     private DispatchOutcome dispatchControlOnce(PassiveKeyLogic.Action action, long now, boolean manual) {
-        return dispatchControlOnce(action, now, manual, true);
-    }
-
-    /**
-     * @param allowWidgetPreference 旧通知是否允许改走小组件。上锁复核必须为 false：
-     *                              小组件是状态 toggle，若首次上锁其实已成功但锁态回执未更新，
-     *                              再 toggle 一次可能把车解锁。
-     */
-    private DispatchOutcome dispatchControlOnce(PassiveKeyLogic.Action action, long now,
-                                                boolean manual, boolean allowWidgetPreference) {
         // 发送前重读当前银河通知；当前按钮优先，历史 PendingIntent 只作为有年龄标记的备用。
         KeyNotificationBridgeService.refreshActiveNotifications();
         KeyNotificationBridgeService.ControlTokenStatus tokenStatus =
@@ -3321,20 +3230,10 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         boolean staleNotificationToken = LockDeliveryPolicy.isStaleFallback(
                 tokenStatus.currentAvailable, tokenStatus.fallbackAgeMs,
                 tokenStatus.notificationAgeMs);
-        String lockHint = currentLockHint();
-        long lockHintAt = currentLockHintAtMs();
-        boolean widgetEnabled = identityStore != null && identityStore.isWidgetFallbackEnabled();
-        boolean widgetTokenAvailable = WidgetTokenBridge.hasLockToken();
-        WidgetTokenPolicy.Route route = WidgetTokenPolicy.selectRoute(action,
-                KeyNotificationBridgeService.hasControlIntent(action),
-                allowWidgetPreference && staleNotificationToken,
-                widgetEnabled, widgetTokenAvailable, lockHint, lockHintAt, now);
-        boolean preferWidgetForStaleNotification = allowWidgetPreference
-                && route == WidgetTokenPolicy.Route.WIDGET && staleNotificationToken;
         String source = "NONE";
         String diagnostic;
         KeyNotificationBridgeService.ControlResult result;
-        if (route == WidgetTokenPolicy.Route.NOTIFICATION) {
+        if (KeyNotificationBridgeService.hasControlIntent(action)) {
             result = manual
                     ? KeyNotificationBridgeService.triggerManualControlViaNotification(action)
                     : sendNotificationControl(action);
@@ -3343,52 +3242,13 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             diagnostic = KeyNotificationBridgeService.getLastControlDiagnostic()
                     + " " + tokenStatus.diagnostic()
                     + " stale_notification_token=" + staleNotificationToken;
-            if (result == KeyNotificationBridgeService.ControlResult.NOT_SENT) {
-                WidgetTokenPolicy.Route fallback = WidgetTokenPolicy.selectRoute(action, false,
-                        widgetEnabled, widgetTokenAvailable, lockHint, lockHintAt, now);
-                if (fallback == WidgetTokenPolicy.Route.WIDGET) {
-                    result = WidgetTokenBridge.triggerToggle(action, lockHint, lockHintAt, now);
-                    source = "WIDGET_FALLBACK";
-                    staleNotificationToken = false;
-                    diagnostic = diagnostic + " fallback=" + WidgetTokenBridge.getLastDiagnostic();
-                    DiagnosticLog.event("Control", "CONTROL_TOKEN_FALLBACK", "action=" + action
-                            + " notification=NOT_SENT widget=" + result);
-                }
-            }
-        } else if (route == WidgetTokenPolicy.Route.WIDGET) {
-            result = WidgetTokenBridge.triggerToggle(action, lockHint, lockHintAt, now);
-            source = "WIDGET";
-            // 小组件成功时不再按旧通知安排复核；小组件失败回退通知时才保留旧 token 标记。
-            staleNotificationToken = false;
-            diagnostic = WidgetTokenBridge.getLastDiagnostic();
-            if (result == KeyNotificationBridgeService.ControlResult.NOT_SENT
-                    && KeyNotificationBridgeService.hasControlIntent(action)) {
-                KeyNotificationBridgeService.ControlResult fallbackResult = manual
-                        ? KeyNotificationBridgeService.triggerManualControlViaNotification(action)
-                        : sendNotificationControl(action);
-                if (fallbackResult != KeyNotificationBridgeService.ControlResult.NOT_SENT) {
-                    result = fallbackResult;
-                    source = tokenStatus.currentAvailable
-                            ? "NOTIFICATION" : "NOTIFICATION_FALLBACK";
-                    staleNotificationToken = LockDeliveryPolicy.isStaleFallback(
-                            tokenStatus.currentAvailable, tokenStatus.fallbackAgeMs,
-                            tokenStatus.notificationAgeMs);
-                    diagnostic = "preferred_widget_failed " + diagnostic
-                            + " fallback=" + KeyNotificationBridgeService.getLastControlDiagnostic()
-                            + " " + tokenStatus.diagnostic()
-                            + " stale_notification_token=" + staleNotificationToken;
-                    DiagnosticLog.event("Control", "CONTROL_TOKEN_FALLBACK", "action=" + action
-                            + " widget=NOT_SENT notification=" + result);
-                }
-            }
         } else {
             result = KeyNotificationBridgeService.ControlResult.NOT_SENT;
             source = "NONE";
-            String reason = widgetRouteReason(action, now);
-            diagnostic = "transport=NONE reason=" + reason + " widget=" + WidgetTokenBridge.getLastDiagnostic()
-                    + " " + tokenStatus.diagnostic();
+            diagnostic = "transport=NONE reason=NOTIFICATION_BUTTON_MISSING "
+                    + tokenStatus.diagnostic();
             DiagnosticLog.event("Control", "CONTROL_TOKEN_REJECTED", "action=" + action
-                    + " reason=" + reason + " " + diagnostic);
+                    + " reason=NOTIFICATION_BUTTON_MISSING " + diagnostic);
         }
         lastControlSource = source;
         lastControlDiagnostic = diagnostic;
@@ -3397,7 +3257,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 && KeyNotificationBridgeService.lastControlUsedCachedToken();
         DiagnosticLog.event("Control", "CONTROL_TOKEN_SOURCE", "action=" + action
                 + " source=" + source + " result=" + result
-                + " prefer_widget_for_stale=" + preferWidgetForStaleNotification
                 + " stale_notification_token=" + staleNotificationToken
                 + " cached_transport=" + usedCachedNotificationToken + " " + diagnostic);
         long tokenAge = LockDeliveryPolicy.effectiveAgeMs(
@@ -3443,14 +3302,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             recordPendingWait("WAIT_VERIFIED_PEER", now);
             return;
         }
-        if (controlRoute(action, now) == WidgetTokenPolicy.Route.NONE) {
+        if (!KeyNotificationBridgeService.hasControlIntent(action)) {
             if (justReady && !KeyNotificationBridgeService.hasCurrentControlIntent(action)) {
                 DiagnosticLog.event("Control", "BUTTON_MISSING_RESCAN", "action=" + action
                         + " " + KeyNotificationBridgeService.diagnosticSnapshot(now));
                 KeyNotificationBridgeService.requestFastRescan(this,
                         KeyNotificationBridgeService.FAST_RESCAN_WINDOW_MS);
             }
-            recordPendingWait(pendingWaitReasonFor(action, now), now);
+            recordPendingWait("WAIT_BUTTON", now);
             return;
         }
         if (!pendingControl.claimAttempt(now, justReady)) {
@@ -3471,7 +3330,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                     + " 尝试=" + pendingControl.getAttempts());
             if (pendingControl.isAttemptsExhausted()) {
                 String reason = "NONE".equals(outcome.source)
-                        ? "官方通知没有可用按钮，请重开官方 App 通知或启用小组件备用"
+                        ? "官方通知没有可用按钮，请重开官方 App 通知"
                         : "车控 token 两次发送失败";
                 cancelPendingControl(reason);
                 relaxGattPriority("control_failed");
@@ -3497,12 +3356,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (lockRetryScheduled) {
             liveTrace.add(LiveActivityTrace.Step.LOCK_CONFIRMING, now,
                     "req_id=" + sequence + " stale_token=true");
-        }
-        if (action == PassiveKeyLogic.Action.LOCK
-                && result == KeyNotificationBridgeService.ControlResult.SENT
-                && ("WIDGET".equals(outcome.source) || "WIDGET_FALLBACK".equals(outcome.source))) {
-            // 小组件是状态切换，不能靠重发复核；六秒后只读锁态，未确认则提示用户手动锁车。
-            scheduleLockVerification(sequence, now, "WIDGET");
         }
         if (action == PassiveKeyLogic.Action.UNLOCK
                 && result == KeyNotificationBridgeService.ControlResult.SENT) {
@@ -3630,14 +3483,14 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 + " distance=" + distance + " lock_dbm=" + lockDbm
                 + " lock_hint=" + (lockHint.isEmpty() ? "UNKNOWN" : lockHint)
                 + " " + signalDiagnostic(now));
-        // 复核只走显式通知上锁，禁止切换成小组件 toggle，避免把已锁车辆再次解锁。
+        // 复核只走显式通知上锁，避免把已锁车辆再次解锁。
         if (!KeyNotificationBridgeService.hasControlIntent(PassiveKeyLogic.Action.LOCK)) {
             lastAction = "上锁复核不可用：官方通知按钮已消失，请手动锁车";
             raiseLockUnconfirmedAlert("RETRY_NOTIFICATION_UNAVAILABLE", now);
             updateNotificationIfNeeded(true);
             return;
         }
-        DispatchOutcome outcome = dispatchControlOnce(PassiveKeyLogic.Action.LOCK, now, false, false);
+        DispatchOutcome outcome = dispatchControlOnce(PassiveKeyLogic.Action.LOCK, now, false);
         lastControlResult = outcome.result.name();
         lastControlSource = outcome.source;
         lastControlDiagnostic = outcome.diagnostic;
@@ -3645,8 +3498,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 + " result=" + outcome.result + " source=" + outcome.source
                 + " " + outcome.diagnostic);
         if (outcome.result == KeyNotificationBridgeService.ControlResult.NOT_SENT) {
-            lastAction = "上锁复核未发送：" + WidgetTokenPolicy.displayReason(widgetRouteReason(
-                    PassiveKeyLogic.Action.LOCK, now));
+            lastAction = "上锁复核未发送：官方通知按钮不可用";
             raiseLockUnconfirmedAlert("RETRY_NOT_SENT", now);
         } else if (outcome.result == KeyNotificationBridgeService.ControlResult.UNKNOWN) {
             lastAction = "上锁复核结果不确定；已停止重发，请核实车锁";
@@ -3673,7 +3525,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 && !"IDENTITY_INCOMPLETE".equals(reason);
     }
 
-    /** 小组件上锁或一次显式复核后，六秒内等待官方锁态；未确认则提示用户手动锁车。 */
+    /** 一次显式上锁复核后，六秒内等待官方锁态；未确认则提示用户手动锁车。 */
     private void scheduleLockVerification(int requestId, long now, String via) {
         lockVerifyAtMs = now + LOCK_CONFIRMATION_WINDOW_MS;
         lockVerifyRequestId = requestId;
@@ -4685,7 +4537,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         lastInteractiveAtMs = now;
         screenOn = true;
         releaseWakeLock();
-        WidgetTokenBridge.setPowerSaveState(powerSaveEnabled, false);
         if (wifiPaused) {
             // 亮屏/解锁只作为“临时全速”加速窗口，息屏靠近仍由低频过滤扫描兜住。
             wifiInteractiveUntilMs = now + WIFI_INTERACTIVE_SCAN_MS;
@@ -5161,9 +5012,6 @@ public class PassiveKeyService extends Service implements SensorEventListener {
                 appendLog("银河钥匙已连接，但测距暂无新样本，无法判定远离 | " + signalDiagnostic(now));
             }
             boolean awayIdle = isAwayIdleState(now);
-            // Wi-Fi 暂停期间同样放宽小组件轮询，避免暂停扫描却仍被高频 token 轮询唤醒。
-            WidgetTokenBridge.setPowerSaveState(powerSaveEnabled || wifiPausedNow,
-                    awayIdle || wifiPausedNow);
             syncProximityListener(now);
             syncScanPowerModeIfNeeded(now, false);
             refreshWakeLock(now);
@@ -5361,7 +5209,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         lastPendingWaitReason = reason;
         lastPendingLogAtMs = now;
         DiagnosticLog.detail("Control", "REQUEST_WAIT", "reason=" + reason + " "
-                + pendingControl.diagnosticSnapshot(now) + " widget=" + WidgetTokenBridge.getLastDiagnostic()
+                + pendingControl.diagnosticSnapshot(now)
                 + " " + KeyNotificationBridgeService.diagnosticSnapshot(now));
     }
 
