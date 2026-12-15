@@ -1034,6 +1034,73 @@ public class MainActivity extends Activity {
         permissionCard.addView(permissionGuideButton, buttonLp());
         maintenancePage.addView(permissionCard, cardLp());
 
+        addSection(maintenancePage, "本车识别");
+        LinearLayout identityCard = card();
+        identityCard.addView(text("本车身份", 16, COLOR_TEXT, Typeface.BOLD));
+        identityView = text("", 13, COLOR_MUTED, Typeface.NORMAL);
+        identityCard.addView(identityView, supportLp());
+        Button bindSuffixButton = outlinedButton("设置本车尾号匹配（可选）");
+        bindSuffixButton.setOnClickListener(v -> promptBindByVinSuffix());
+        identityCard.addView(bindSuffixButton, buttonLp());
+        Button compatibilityButton = tonalButton("上报车型兼容问题");
+        compatibilityButton.setContentDescription("临时抓取十秒原始蓝牙广播并上传，需填写具体异常");
+        compatibilityButton.setOnClickListener(v -> promptLogUpload(true));
+        identityCard.addView(compatibilityButton, buttonLp());
+        Button resetButton = dangerOutlinedButton("重新学习本车");
+        resetButton.setOnClickListener(v -> confirmResetIdentity());
+        identityCard.addView(resetButton, buttonLp());
+        maintenancePage.addView(identityCard, cardLp());
+
+        addSection(maintenancePage, "应用维护");
+        LinearLayout updateCard = card();
+        updateCard.addView(text("应用更新", 17, COLOR_TEXT, Typeface.BOLD));
+        updateStatusView = text("读取更新状态...", 13, COLOR_MUTED, Typeface.NORMAL);
+        updateCard.addView(updateStatusView, supportLp());
+        autoUpdateSwitch = switchToggle();
+        settingUpdateSwitch = true;
+        autoUpdateSwitch.setChecked(UpdateManager.isAutoEnabled(this));
+        settingUpdateSwitch = false;
+        autoUpdateSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingUpdateSwitch) return;
+            UpdateManager.setAutoEnabled(this, isChecked);
+            if (isChecked) UpdateManager.maybeAutoCheck(this);
+            refreshUi();
+        });
+        betaUpdateSwitch = switchToggle();
+        settingUpdateSwitch = true;
+        betaUpdateSwitch.setChecked(UpdateManager.isBetaChannelEnabled(this));
+        settingUpdateSwitch = false;
+        betaUpdateSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (settingUpdateSwitch) return;
+            if (isChecked && !UpdateManager.hasBetaToken(this)) {
+                settingUpdateSwitch = true;
+                betaUpdateSwitch.setChecked(false);
+                settingUpdateSwitch = false;
+                promptBetaToken(true);
+                return;
+            }
+            UpdateManager.setBetaChannelEnabled(this, isChecked);
+            if (isChecked) UpdateManager.checkNow(this, true);
+            refreshUi();
+        });
+        addDivider(updateCard);
+        addSwitchRow(updateCard, "自动检查更新", "正式通道每 1 小时；测试通道每 2 分钟",
+                autoUpdateSwitch, false);
+        addSwitchRow(updateCard, "测试通道",
+                "仅本机：需要粘贴私有 beta 访问令牌；公开 APK 不含令牌，其他人无法下载",
+                betaUpdateSwitch, true);
+        Button betaTokenButton = outlinedButton("设置/更换测试令牌");
+        betaTokenButton.setOnClickListener(v -> promptBetaToken(false));
+        updateCard.addView(betaTokenButton, buttonLp());
+        updateActionButton = tonalButton("立即检查更新");
+        updateActionButton.setOnClickListener(v -> handleUpdateAction());
+        updateCard.addView(updateActionButton, buttonLp());
+        updateCard.addView(text(
+                "正式通道走 Cloudflare/GitHub；测试通道只从私有 beta 源下载，且只有白名单 UID 可访问。"
+                        + "安装前校验 SHA-256、包名、构建号和当前签名。",
+                12, COLOR_MUTED, Typeface.NORMAL), supportLp());
+        maintenancePage.addView(updateCard, cardLp());
+
         addSection(maintenancePage, "诊断工具");
         LinearLayout rssiChartCard = card();
         rssiChartCard.addView(text("蓝牙信号实时曲线", 16, COLOR_TEXT, Typeface.BOLD));
