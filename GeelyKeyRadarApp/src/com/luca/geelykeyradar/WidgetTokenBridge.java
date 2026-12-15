@@ -778,14 +778,19 @@ final class WidgetTokenBridge {
             lockConfirmToken = confirm ? OfficialControlToken.widgetToggle(visit.lockConfirm, now) : null;
             if (visit.config != null) configLaunchIntent = visit.config;
             if (visit.configView != null) configLaunchView = visit.configView;
-            if (visit.lockHint != null) {
+            // 小组件处于 confirm_pending 时显示的是“等待确认”的临时状态，
+            // 车机离线时可能长时间停在乐观的 LOCKED/UNLOCKED，不能当成车辆真实锁态。
+            boolean confirmPending = lockConfirmToken != null && lockClickToken == null;
+            String provisionalHint = visit.lockHint;
+            if (visit.lockHint != null && !confirmPending) {
                 observedLockHint = visit.lockHint;
                 observedLockHintAtMs = now;
             }
-            if (lockConfirmToken != null && lockClickToken == null) {
+            if (confirmPending) {
                 status = "官方小组件等待确认";
                 lastDiagnostic = "widget=confirm_pending confirm=PI config=" + hasConfig
-                        + " lock_hint=" + (observedLockHint.isEmpty() ? "UNKNOWN" : observedLockHint);
+                        + " lock_hint=" + (observedLockHint.isEmpty() ? "UNKNOWN" : observedLockHint)
+                        + (provisionalHint != null ? " provisional_lock_hint=" + provisionalHint : "");
             } else if (lockClickToken != null) {
                 status = "官方小组件车锁 token 已就绪";
                 lastDiagnostic = "widget=ready click=PI confirm=" + (lockConfirmToken != null ? "PI" : "pending")

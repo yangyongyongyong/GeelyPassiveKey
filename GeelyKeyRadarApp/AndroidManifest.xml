@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     package="com.luca.geelykeyradar"
-    android:versionCode="642"
-    android:versionName="4.6.41-min">
+    android:versionCode="644"
+    android:versionName="4.6.42-min">
 
     <uses-sdk
         android:minSdkVersion="29"

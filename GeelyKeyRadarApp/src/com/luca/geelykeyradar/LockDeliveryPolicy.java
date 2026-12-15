@@ -41,17 +41,21 @@ final class LockDeliveryPolicy {
     }
 
     /**
-     * 只要本次上锁使用的通知快照已过期（无论来自当前 View 还是历史缓存），
-     * 且尚未看到上锁回执，就允许一次显式复核：旧通知按钮的 SENT 只能证明投递，
-     * 不能证明车辆执行。新鲜通知 token 仍不重复发送，避免正常上锁被双发。
+     * 旧通知 token 的自动复核必须避免“重复上锁”：
+     * - 历史缓存 token 本来就没有可用的当前按钮，允许复核一次；
+     * - 当前 View token 只有官方锁态明确为 UNLOCKED（仍确认未锁）时才复核；
+     * - 锁态 UNKNOWN（小组件未启用/未确认）时绝不自动补发，只发一次并提示手动确认。
+     * 车辆网络离线时官方锁态可能延迟，盲目复核会把已成功的上锁再发一次。
      */
     static boolean shouldScheduleRetry(PassiveKeyLogic.Action action, boolean delivered,
-                                       boolean staleToken, boolean autoLock, String lockHint) {
+                                       boolean staleToken, boolean cachedTokenTransport,
+                                       boolean autoLock, String lockHint) {
         return action == PassiveKeyLogic.Action.LOCK
                 && delivered
                 && autoLock
+                && staleToken
                 && !"LOCKED".equals(lockHint)
-                && staleToken;
+                && (cachedTokenTransport || "UNLOCKED".equals(lockHint));
     }
 
     /** 到达重试时刻后，必须仍满足安全条件；任何条件变化都放弃，不累计第三次发送。 */
@@ -59,7 +63,10 @@ final class LockDeliveryPolicy {
                                boolean serviceEnabled, boolean autoLock, boolean blocked,
                                boolean officialConnected, boolean signalFresh,
                                float distanceDbm, float lockDbm, String lockHint,
-                               long elapsedSinceDeliveryMs) {
+                               long elapsedSinceDeliveryMs, boolean cachedTokenRetry) {
+        boolean lockStateAllows = cachedTokenRetry
+                ? !"LOCKED".equals(lockHint)
+                : "UNLOCKED".equals(lockHint);
         return action == PassiveKeyLogic.Action.LOCK
                 && !retryUsed
                 && serviceEnabled
@@ -67,7 +74,7 @@ final class LockDeliveryPolicy {
                 && !blocked
                 && officialConnected
                 && signalFresh
-                && !"LOCKED".equals(lockHint)
+                && lockStateAllows
                 && elapsedSinceDeliveryMs >= RETRY_DELAY_MS
                 && Float.isFinite(distanceDbm)
                 && Float.isFinite(lockDbm)

@@ -128,6 +128,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private long lockDeliveryRetryAtMs = 0L;
     private int lockDeliveryRetryRequestId = 0;
     private String lockDeliveryRetryReason = "";
+    private boolean lockDeliveryRetryCached = false;
     /** 小组件上锁或通知复核后，等待官方锁态回执的最后检查时刻。 */
     private volatile long lockVerifyAtMs = 0L;
     private volatile int lockVerifyRequestId = 0;
@@ -3546,7 +3547,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         String lockHint = currentLockHint();
         if (!outcome.staleNotificationToken
                 || !LockDeliveryPolicy.shouldScheduleRetry(action, true,
-                outcome.staleNotificationToken, autoLock, lockHint)) {
+                outcome.staleNotificationToken, outcome.usedCachedNotificationToken,
+                autoLock, lockHint)) {
             DiagnosticLog.event("Control", "LOCK_RETRY_SKIPPED", "req_id=" + requestId
                     + " lock_hint=" + (lockHint.isEmpty() ? "UNKNOWN" : lockHint)
                     + " token_age_ms=" + outcome.notificationTokenAgeMs
@@ -3556,6 +3558,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         }
         lockDeliveryRetryPending = true;
         lockDeliveryRetryUsed = false;
+        lockDeliveryRetryCached = outcome.usedCachedNotificationToken;
         lockDeliverySentAtMs = now;
         lockDeliveryRetryAtMs = now + LockDeliveryPolicy.RETRY_DELAY_MS;
         lockDeliveryRetryRequestId = requestId;
@@ -3594,12 +3597,13 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         float distance = lastSmoothRssi;
         boolean canRetry = LockDeliveryPolicy.canRetryNow(PassiveKeyLogic.Action.LOCK,
                 lockDeliveryRetryUsed, serviceEnabled, autoLock, blocked || !identityReady, connected,
-                signalFresh, distance, lockDbm, lockHint, now - lockDeliverySentAtMs);
+                signalFresh, distance, lockDbm, lockHint, now - lockDeliverySentAtMs,
+                lockDeliveryRetryCached);
         if (!canRetry) {
             int requestId = lockDeliveryRetryRequestId;
             String reason = lockRetryBlockReason(serviceEnabled, autoLock, identityReady, blocked,
                     connected, signalFresh, distance, lockDbm, lockHint,
-                    lockDeliveryRetryUsed, now - lockDeliverySentAtMs);
+                    lockDeliveryRetryUsed, now - lockDeliverySentAtMs, lockDeliveryRetryCached);
             clearLockDeliveryRetry(reason);
             lastAction = "上锁指令已交付，但未获得车辆确认（" + reason + "）";
             DiagnosticLog.event("Control", "LOCK_RETRY_BLOCKED", "req_id=" + requestId
@@ -3733,7 +3737,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private static String lockRetryBlockReason(boolean serviceEnabled, boolean autoLock,
                                                boolean identityReady, boolean blocked, boolean connected,
                                                boolean signalFresh, float distance, float lockDbm,
-                                               String lockHint, boolean used, long elapsedMs) {
+                                               String lockHint, boolean used, long elapsedMs,
+                                               boolean cachedTokenRetry) {
         if (!serviceEnabled) return "SERVICE_DISABLED";
         if (!autoLock) return "AUTO_LOCK_DISABLED";
         if (!identityReady) return "IDENTITY_INCOMPLETE";
@@ -3746,6 +3751,9 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         if (!Float.isFinite(distance) || !Float.isFinite(lockDbm) || distance > lockDbm) {
             return "NO_LONGER_FAR";
         }
+        if (!cachedTokenRetry && !"UNLOCKED".equals(lockHint)) {
+            return "LOCK_STATE_UNKNOWN";
+        }
         return "NOT_ELIGIBLE";
     }
 
@@ -3753,6 +3761,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
     private void clearLockDeliveryRetry(String reason) {
         if (!lockDeliveryRetryPending) {
             lockDeliveryRetryUsed = false;
+            lockDeliveryRetryCached = false;
             return;
         }
         int requestId = lockDeliveryRetryRequestId;
@@ -3762,6 +3771,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         lockDeliveryRetryAtMs = 0L;
         lockDeliveryRetryRequestId = 0;
         lockDeliveryRetryReason = "";
+        lockDeliveryRetryCached = false;
         DiagnosticLog.event("Control", "LOCK_RETRY_CANCELLED", "req_id=" + requestId
                 + " reason=" + reason);
     }
