@@ -100,7 +100,7 @@ final class PassiveKeyLogic {
     synchronized void setThresholds(float unlockDbm, float lockDbm, long lockDwellMs) {
         this.unlockDbm = unlockDbm;
         this.lockDbm = Math.min(lockDbm, unlockDbm - 6.0f);
-        this.lockDwellMs = Math.max(1500L, lockDwellMs);
+        this.lockDwellMs = Math.max(0L, lockDwellMs);
         resetLockDwell();
     }
 
@@ -318,11 +318,12 @@ final class PassiveKeyLogic {
             }
 
             long elapsed = nowMs - lockDwellStartMs;
+            int minSamples = lockDwellMs <= 0L ? 1 : LOCK_MIN_SAMPLES;
             if (autoLock
                     && pendingAction == Action.NONE
                     && lockRequests < MAX_REQUESTS_PER_ACTION
                     && nowMs >= controlRetryAfterMs
-                    && lockDwellSamples >= LOCK_MIN_SAMPLES
+                    && lockDwellSamples >= minSamples
                     && elapsed >= lockDwellMs
                     && (lastNearAtMs == 0L || (nowMs - lastNearAtMs) >= NEAR_GUARD_MS)) {
                 pendingAction = Action.LOCK;
@@ -342,7 +343,7 @@ final class PassiveKeyLogic {
                     : pendingAction != Action.NONE ? "CONTROL_PENDING"
                     : lockRequests >= MAX_REQUESTS_PER_ACTION ? "LOCK_REQUEST_LIMIT"
                     : nowMs < controlRetryAfterMs ? "CONTROL_RETRY_COOLDOWN"
-                    : lockDwellSamples < LOCK_MIN_SAMPLES ? "LOCK_NEEDS_SAMPLES"
+                    : lockDwellSamples < (lockDwellMs <= 0L ? 1 : LOCK_MIN_SAMPLES) ? "LOCK_NEEDS_SAMPLES"
                     : elapsed < lockDwellMs ? "LOCK_DWELL_IN_PROGRESS" : "NEAR_GUARD", nowMs);
         }
 
@@ -633,7 +634,8 @@ final class PassiveKeyLogic {
         }
         return autoLock && hasBeenNear && hasConfirmedDeparture() && nowMs >= lockInhibitUntilMs
                 && lastSampleAtMs > 0L && (nowMs - lastSampleAtMs) <= SIGNAL_STALE_MS
-                && lastDistanceDbm <= lockDbm && lockDwellSamples >= LOCK_MIN_SAMPLES
+                && lastDistanceDbm <= lockDbm
+                && lockDwellSamples >= (lockDwellMs <= 0L ? 1 : LOCK_MIN_SAMPLES)
                 && lockDwellStartMs > 0L && (nowMs - lockDwellStartMs) >= lockDwellMs
                 && (lastNearAtMs == 0L || (nowMs - lastNearAtMs) >= NEAR_GUARD_MS);
     }

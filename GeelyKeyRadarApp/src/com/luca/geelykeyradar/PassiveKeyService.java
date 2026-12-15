@@ -1644,7 +1644,7 @@ public class PassiveKeyService extends Service implements SensorEventListener {
         float safeConnect = Float.isFinite(newConnectDbm) ? newConnectDbm : VehicleIdentityStore.DEFAULT_CONNECT_DBM;
         float clampedUnlock = Math.max(-90.0f, Math.min(-40.0f, safeUnlock));
         float clampedLock = Math.max(-98.0f, Math.min(clampedUnlock - 6.0f, safeLock));
-        long clampedDwell = Math.max(1500L, Math.min(20000L, newLockDwellMs));
+        long clampedDwell = Math.max(0L, Math.min(20000L, newLockDwellMs));
         float clampedConnect = Math.max(-115.0f, Math.min(clampedUnlock - 5.0f, safeConnect));
         this.unlockDbm = clampedUnlock;
         this.lockDbm = clampedLock;

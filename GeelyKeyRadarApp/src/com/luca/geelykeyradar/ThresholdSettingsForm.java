@@ -13,7 +13,7 @@ final class ThresholdSettingsForm {
     static final float MAX_LOCK_DBM = -46.0f;
     static final float MIN_CONNECT_GAP_DBM = 5.0f;
     static final float MIN_GAP_DBM = 6.0f;
-    static final double MIN_DWELL_SECONDS = 1.5;
+    static final double MIN_DWELL_SECONDS = 0.0;
     static final double MAX_DWELL_SECONDS = 20.0;
 
     static final class Result {
@@ -90,7 +90,7 @@ final class ThresholdSettingsForm {
         if (!Double.isFinite(dwellSeconds)) {
             dwellError = "请输入连续确认秒数，例如 2";
         } else if (dwellSeconds < MIN_DWELL_SECONDS || dwellSeconds > MAX_DWELL_SECONDS) {
-            dwellError = "确认时长范围为 1.5 至 20 秒";
+            dwellError = "确认时长范围为 0 至 20 秒";
         }
         if (!Double.isFinite(connect)) {
             connectError = "请输入蓝牙连接触发信号，例如 -95";

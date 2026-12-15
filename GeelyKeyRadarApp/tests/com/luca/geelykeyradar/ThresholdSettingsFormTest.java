@@ -31,7 +31,9 @@ public final class ThresholdSettingsFormTest {
 
     /** 输入范围与现有服务一致，保存前指出越界和不足6dB缓冲，不静默截断用户数字。 */
     private static void boundsAndHysteresis() {
-        check(ThresholdSettingsForm.validate("-90", "-98", "1.5", "-115").isValid(), "支持最弱信号及最短时长边界");
+        check(ThresholdSettingsForm.validate("-90", "-98", "1.5", "-115").isValid(), "支持最弱信号及 1.5 秒时长");
+        check(ThresholdSettingsForm.validate("-79", "-85", "0", "-95").isValid(), "支持 0 秒离开确认");
+        check(ThresholdSettingsForm.validate("-79", "-85", "0", "-95").dwellMs == 0L, "0 秒应保存为 0ms");
         check(ThresholdSettingsForm.validate("-40", "-46", "20", "-45").isValid(), "支持最强信号及最长时长边界");
         check(!ThresholdSettingsForm.validate("-91", "-98", "4.5", "-95").unlockError.isEmpty(), "解锁越界标在解锁字段");
         check(!ThresholdSettingsForm.validate("-79", "-99", "4.5", "-95").lockError.isEmpty(), "上锁越界标在上锁字段");
@@ -39,7 +41,7 @@ public final class ThresholdSettingsFormTest {
         check(!gap.isValid() && gap.lockError.contains("-85") && gap.unlockError.isEmpty(), "提示当前上锁至少需要-85");
         ThresholdSettingsForm.Result connectGap = ThresholdSettingsForm.validate("-79", "-85", "2", "-80");
         check(!connectGap.isValid() && connectGap.connectError.contains("-84"), "连接触发至少比解锁低5dB");
-        check(!ThresholdSettingsForm.validate("-79", "-85", "1.49", "-95").dwellError.isEmpty(), "不接受低于1.5秒");
+        check(!ThresholdSettingsForm.validate("-79", "-85", "-0.01", "-95").dwellError.isEmpty(), "不接受负数时长");
         check(!ThresholdSettingsForm.validate("-79", "-85", "20.01", "-95").dwellError.isEmpty(), "不接受高于20秒");
     }
 

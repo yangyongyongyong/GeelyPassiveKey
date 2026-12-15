@@ -115,8 +115,8 @@ final class ThresholdSettingsDialog {
                 "推荐 " + ThresholdSettingsForm.number(VehicleIdentityStore.DEFAULT_LOCK_DBM) + " dBm · 范围 -98 至 -46",
                 "更负通常要走得更远；至少比解锁低 6 dB。", COLOR_PURPLE, true);
         dwell = field(content, "04  离开确认时长", "弱信号持续达到此时长，才满足上锁确认。", "", "秒",
-                "推荐 " + ThresholdSettingsForm.seconds(VehicleIdentityStore.DEFAULT_LOCK_DWELL_MS) + " 秒 · 范围 1.5 至 20",
-                "更长可减少短暂遮挡误锁，但锁车也会更晚。", COLOR_TEAL, false);
+                "推荐 " + ThresholdSettingsForm.seconds(VehicleIdentityStore.DEFAULT_LOCK_DWELL_MS) + " 秒 · 范围 0 至 20",
+                "0 秒表示首次达到远场信号即上锁；更长可减少短暂遮挡误锁，但锁车也会更晚。", COLOR_TEAL, false);
         connect.input.setHint(ThresholdSettingsForm.number(VehicleIdentityStore.DEFAULT_CONNECT_DBM));
         unlock.input.setHint(ThresholdSettingsForm.number(VehicleIdentityStore.DEFAULT_UNLOCK_DBM));
         lock.input.setHint(ThresholdSettingsForm.number(VehicleIdentityStore.DEFAULT_LOCK_DBM));

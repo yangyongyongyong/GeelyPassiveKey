@@ -50,6 +50,7 @@ public final class PassiveKeyLogicTest {
         nativeApproachLockRecoversOnceWhileStillNear();
         nativeApproachLockRejectsStaleOrManualLock();
         projectDefaultsMatchAdjustedSettings();
+        zeroDwellLocksOnFirstFarSample();
         defaultOfficialConnectRespectsUnlockThreshold();
         defaultOfficialConnectUnlocksIfFreshSampleAlreadyNear();
         rotatedAutoNearApproachUnlocksOnOfficialConnect();
@@ -878,6 +879,18 @@ public final class PassiveKeyLogicTest {
                 "口袋折返第一帧先开始1秒确认");
         check(logic.onSample(-71f, -79f, lockAt + 6_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
                 "口袋折返持续满1秒且明显脱离上锁区应成功解锁");
+    }
+
+    /** 离开确认时长允许 0 秒：首次达到远场且满足近场保护后立即上锁。 */
+    private static void zeroDwellLocksOnFirstFarSample() {
+        PassiveKeyLogic logic = new PassiveKeyLogic();
+        logic.setThresholds(-75.0f, -85.0f, 0L);
+        check(logic.getLockDwellMs() == 0L, "0 秒确认不应被夹到 1.5 秒");
+        check(logic.onSample(-60f, 1_000L, true, false, true, true) == PassiveKeyLogic.Action.UNLOCK,
+                "先完成近车解锁");
+        logic.onControlSent(PassiveKeyLogic.Action.UNLOCK, 1_000L);
+        check(logic.onSample(-90f, 7_000L, true, false, true, true) == PassiveKeyLogic.Action.LOCK,
+                "0 秒确认应在首个远场样本（过近场保护后）立即上锁");
     }
 
     /** 既有算法回归固定使用旧基线，避免默认值调整掩盖状态机行为变化。 */
