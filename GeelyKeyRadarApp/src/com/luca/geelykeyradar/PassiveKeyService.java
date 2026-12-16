@@ -4909,9 +4909,15 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return;
         }
         if (SCAN_RESTART_BUDGET.delayMs(now) > 0L) return;
-        DiagnosticLog.event("Scan", "SCAN_SCREEN_OFF_REFRESH", scanDiagnostic(now, false));
+        DiagnosticLog.event("Scan", "SCAN_SCREEN_OFF_REFRESH",
+                scanDiagnostic(now, false) + " action=HARD_RESET");
+        // 息屏刷新只做软重启时，OriginOS/HyperOS 上已经失联的 Scanner 代理可能继续静默；
+        // 和看门狗 HARD_RESET 一样重新获取 Adapter/Scanner，避免息屏走近车辆一直收不到广播。
         stopBleScan(true);
-        startBleScan();
+        reinitializeBluetoothScanner();
+        lastScanRestartAtMs = now;
+        handler.removeCallbacks(restartScanRunnable);
+        handler.postDelayed(restartScanRunnable, 100L);
     }
 
     private final Runnable tickRunnable = new Runnable() {
