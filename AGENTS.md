@@ -124,7 +124,7 @@ PY
   - `GET/POST /admin/beta`：Bearer `ADMIN_TOKEN`
   - `BETA_CLIENT_TOKEN` 不在公开仓库/公开 APK 里；用户首次开启测试通道时从 `~/.geely-beta.env` 粘贴到 App。即使 UID 泄露，没有令牌也拿不到 beta。
 - App：维护 → **测试通道**；首次开启会要求粘贴访问令牌，之后每 2 分钟检查 beta 源，也可点“立即检查更新”。
-- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.47-min / 653`，beta 由 `beta-publish.sh` 自动取 max(正式, 上次 beta)+1。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
+- 版本规则：beta 与正式共用递增序列。当前正式 `4.6.48-min / 654`，beta 由 `beta-publish.sh` 自动取 max(正式, 上次 beta)+1。beta 验证通过后把同一个包/更高 versionCode promote 为正式；不要用远高于正式版的跳号，否则回正式版会因 Android 降级限制装不上。
 - beta APK 仍必须用同一签名证书；`UpdateManager` 安装前校验 SHA-256、包名、versionCode 和签名。
 
 ## 5. 当前关键设计（避免回退）

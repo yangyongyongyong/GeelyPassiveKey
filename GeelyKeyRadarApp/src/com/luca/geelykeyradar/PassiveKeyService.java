@@ -1079,21 +1079,23 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return "系统授权仍在，但通知桥接未绑定；请打开“授权与运行全检”修复";
         }
         if (!KeyNotificationBridgeService.isNotificationListenerEnabled(this)) return "请先开启本应用的通知使用权";
+        if (!KeyNotificationBridgeService.isListenerConnected()) return "通知监听尚未就绪，请稍后重试";
+        // 官方 App 被杀后台重开后，先同步重读一次系统当前活动通知，防止回调延迟或状态未刷新导致误判无按钮。
+        KeyNotificationBridgeService.refreshActiveNotifications();
+        String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
         if (!KeyNotificationBridgeService.isGeelyNotificationPresent()) {
             if (isSystemCarConnectedWithoutOfficialNotification(now)) {
-                String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
                 return "蓝牙已连到车，但未收到" + officialName
                         + "常驻通知：请去系统开启" + officialName + "的通知权限与后台保活";
             }
-            String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
             return "通知监听已连接，但尚未读到" + officialName + "钥匙通知；请保持官方端连接并稍后重试";
         }
-        if (!KeyNotificationBridgeService.isListenerConnected()) return "通知监听尚未就绪，请稍后重试";
         if (!isOfficialConnected()) {
-            String officialName = OfficialTarget.displayName(this, garage.brandMode, manualCarBrand);
             return officialName + "蓝牙钥匙未连接，请先在" + officialName + "连接车辆";
         }
-        if (!KeyNotificationBridgeService.hasControlIntent(action)) return "未找到对应的银河通知按钮";
+        if (!KeyNotificationBridgeService.hasControlIntent(action)) {
+            return "未找到对应的" + officialName + "通知按钮";
+        }
         if (now < nextManualControlAtMs) return "操作过于频繁，请等待两秒后重试";
         return "";
     }
@@ -3303,7 +3305,8 @@ public class PassiveKeyService extends Service implements SensorEventListener {
             return;
         }
         if (!KeyNotificationBridgeService.hasControlIntent(action)) {
-            if (justReady && !KeyNotificationBridgeService.hasCurrentControlIntent(action)) {
+            if ((justReady || !KeyNotificationBridgeService.isFastRescanActive())
+                    && !KeyNotificationBridgeService.hasCurrentControlIntent(action)) {
                 DiagnosticLog.event("Control", "BUTTON_MISSING_RESCAN", "action=" + action
                         + " " + KeyNotificationBridgeService.diagnosticSnapshot(now));
                 KeyNotificationBridgeService.requestFastRescan(this,

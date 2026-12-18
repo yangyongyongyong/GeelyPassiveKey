@@ -117,6 +117,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     private static final Map<String, OfficialNotifIds> NOTIF_IDS_BY_PKG = new HashMap<>();
+    private static final Map<String, String> PACKAGE_FINGERPRINT_BY_PKG = new HashMap<>();
     private static final Map<String, Boolean> PACKAGE_CONNECTED_MAP = new HashMap<>();
     private static volatile OfficialBrandPolicy.Brand activeFilterBrand = OfficialBrandPolicy.Brand.AUTO;
     private static volatile String activeOfficialPackage = "";
@@ -462,10 +463,17 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
-    /** 监听已连接但尚未读到银河通知时周期重扫，覆盖系统刚绑定时的空列表竞态。 */
+    /** 监听已连接但通知缺失、或官方已连接/鉴权就绪却仍无当前按钮时周期重扫。 */
     private static void rescanIfMissing(long nowMs) {
         KeyNotificationBridgeService service = instance;
-        if (service == null || !service.listenerConnected || geelyNotificationPresent) return;
+        if (service == null) return;
+        boolean hasCurrentButton = hasCurrentControlIntent(PassiveKeyLogic.Action.UNLOCK)
+                || hasCurrentControlIntent(PassiveKeyLogic.Action.LOCK);
+        if (!NotificationCandidatePolicy.shouldRescanForButtons(
+                service.listenerConnected, geelyNotificationPresent,
+                geelyBleConnected, gattAuthReady, hasCurrentButton)) {
+            return;
+        }
         if ((nowMs - lastMissingRescanAtMs) < MISSING_NOTIFICATION_RESCAN_MS) return;
         lastMissingRescanAtMs = nowMs;
         service.scanExistingNotifications();
@@ -494,12 +502,49 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
+    /** 读取官方端安装包指纹（版本码+更新时间+APK路径）；升级或重装后主动淘汰旧资源ID与包上下文。 */
+    @SuppressWarnings("deprecation")
+    private static String readPackageFingerprint(Context context, String pkg) {
+        if (context == null || pkg == null || pkg.isEmpty()) return "";
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(pkg, 0);
+            if (info == null) return "";
+            long ver = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            String sourceDir = info.applicationInfo != null && info.applicationInfo.sourceDir != null
+                    ? info.applicationInfo.sourceDir : "";
+            return ver + ":" + info.lastUpdateTime + ":" + sourceDir;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 校验并同步官方端安装包指纹；变化时清理静态资源ID缓存并通知重建包上下文。 */
+    private static boolean invalidateIfPackageVersionChanged(Context context, String pkg) {
+        String fp = readPackageFingerprint(context, pkg);
+        if (fp.isEmpty()) return false;
+        synchronized (NOTIF_IDS_BY_PKG) {
+            String prev = PACKAGE_FINGERPRINT_BY_PKG.get(pkg);
+            if (fp.equals(prev)) {
+                return false;
+            }
+            PACKAGE_FINGERPRINT_BY_PKG.put(pkg, fp);
+            if (prev != null) {
+                NOTIF_IDS_BY_PKG.remove(pkg);
+                DiagnosticLog.event("Notification", "OFFICIAL_PACKAGE_CHANGED",
+                        "pkg=" + pkg + " old=" + prev + " new=" + fp);
+                return true;
+            }
+            return false;
+        }
+    }
+
     private static OfficialNotifIds resolveOfficialViewIdsFor(Context context, String officialPkg) {
         if (officialPkg == null || officialPkg.isEmpty()) {
             return new OfficialNotifIds(ID_NOTIF_LAYOUT_LOCK_UNLOCK, ID_NOTIF_TV_LOCK,
                     ID_NOTIF_TV_STATUS_CONN, ID_NOTIF_TV_STATUS_DISCONN,
                     ID_NOTIF_TV_STATUS_NO, ID_NOTIF_TV_UNLOCK, 0, 0, 0);
         }
+        invalidateIfPackageVersionChanged(context, officialPkg);
         synchronized (NOTIF_IDS_BY_PKG) {
             OfficialNotifIds cached = NOTIF_IDS_BY_PKG.get(officialPkg);
             if (cached != null) return cached;
@@ -558,6 +603,20 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         return n != null
                 && (n.flags & Notification.FLAG_ONGOING_EVENT) != 0
                 && (n.contentView != null || n.bigContentView != null);
+    }
+
+    /** 只有包含自定义视图或标准动作的通知才参与候选打分与状态更新，避免空壳占位通知抢占高分。 */
+    @SuppressWarnings("deprecation")
+    private static boolean isActionableOfficialCandidate(StatusBarNotification sbn) {
+        if (!isOfficialKeyNotification(sbn)) return false;
+        Notification n = sbn.getNotification();
+        if (n == null) return false;
+        return NotificationCandidatePolicy.isActionableNotification(
+                (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0,
+                n.contentView != null,
+                n.bigContentView != null,
+                n.headsUpContentView != null,
+                n.actions != null && n.actions.length > 0);
     }
 
     public static boolean isGeelyBleConnected() {
@@ -622,8 +681,15 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     static boolean refreshActiveNotifications() {
         KeyNotificationBridgeService svc = instance;
         if (svc == null || !svc.listenerConnected) return false;
-        svc.scanExistingNotifications();
+        svc.scanExistingNotifications(true);
         return true;
+    }
+
+    /** 返回当前是否正处于高频通知补扫窗口内。 */
+    static boolean isFastRescanActive() {
+        KeyNotificationBridgeService svc = instance;
+        return svc != null && svc.listenerConnected
+                && svc.fastRescanUntilMs > SystemClock.elapsedRealtime();
     }
 
     /** 无NotificationListener实例时保留应用上下文用于禁控检查，不用于伪造按钮。 */
@@ -866,6 +932,17 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
+    /** 官方通知确认被移除后清理持久化的旧PendingIntent，防止重启后复用死进程token。 */
+    private static void clearPersistedPendingIntents() {
+        Context context = controlContext != null ? controlContext : instance;
+        if (context == null) return;
+        try {
+            context.getSharedPreferences(CONTROL_CACHE_PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_UNLOCK_PI).remove(KEY_LOCK_PI).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 恢复私有PendingIntent；格式损坏或系统拒绝时删除缓存并退回实时通知。 */
     private static PendingIntent restorePendingIntent(String key) {
         Context context = controlContext;
@@ -983,13 +1060,18 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             lastPostedAtMs = SystemClock.elapsedRealtime();
             lastSeenAtMs = lastPostedAtMs;
             ensureRadarServiceRunning();
+            if (!isActionableOfficialCandidate(sbn)) {
+                DiagnosticLog.detail("Notification", "CANDIDATE_EMPTY_IGNORED",
+                        "id=" + sbn.getId() + " pkg=" + sbn.getPackageName());
+                return;
+            }
             int score = notificationScore(sbn);
             boolean sameNotification = sbn.getKey() != null
                     && sbn.getKey().equals(lastParsedCandidateKey);
             if (sameNotification || NotificationCandidatePolicy.shouldReplace(
                     score, sbn.getPostTime(),
                     lastParsedCandidateScore, lastParsedCandidatePostTime)) {
-                parseSelectedNotification(sbn, score);
+                parseSelectedNotification(sbn, score, false);
             } else {
                 DiagnosticLog.detail("Notification", "CANDIDATE_IGNORED",
                         "id=" + sbn.getId() + " score=" + score
@@ -1011,11 +1093,12 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                 sbn == null ? 0L : sbn.getPostTime());
     }
 
-    private void parseSelectedNotification(StatusBarNotification sbn, int score) {
+    /** 记录已选中的高分官方通知候选，并按到达来源推进解析版本号。 */
+    private void parseSelectedNotification(StatusBarNotification sbn, int score, boolean fromActiveScan) {
         lastParsedCandidateScore = score;
         lastParsedCandidatePostTime = sbn.getPostTime();
         lastParsedCandidateKey = sbn.getKey() == null ? "" : sbn.getKey();
-        parseGeelyNotification(sbn);
+        parseGeelyNotification(sbn, fromActiveScan);
     }
 
     private void ensureRadarServiceRunning() {
@@ -1074,8 +1157,10 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             synchronized (PACKAGE_CONNECTED_MAP) {
                 PACKAGE_CONNECTED_MAP.remove(removedPkg);
             }
-            if (geelyBleConnected && !activeOfficialPackage.isEmpty()
-                    && !activeOfficialPackage.equals(removedPkg)) {
+            if (!activeOfficialPackage.isEmpty() && !activeOfficialPackage.equals(removedPkg)) {
+                if (!geelyBleConnected) {
+                    mainHandler.post(this::scanExistingNotifications);
+                }
                 return;
             }
             diagnosticCounters.increment("notification_removed");
@@ -1088,8 +1173,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                     + " " + notificationEpoch.diagnosticSnapshot());
             Runnable clear = () -> {
                 if (instance != this || !notificationEpoch.isCurrent(token)) return;
-                clearOfficialNotification();
-                scanExistingNotifications();
+                clearPersistedPendingIntents();
+                clearOfficialNotification(true);
+                scanExistingNotifications(true);
             };
             if (Looper.myLooper() == Looper.getMainLooper()) clear.run();
             else mainHandler.post(clear);
@@ -1098,9 +1184,14 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
     /** 重新绑定后读取当前钥匙通知，通知不存在时清空旧状态。 */
     public void scanExistingNotifications() {
+        scanExistingNotifications(false);
+    }
+
+    /** 主动扫描当前系统通知；forceReparse=true 时跳过 250ms 去重，确保发控前拿到最新按钮。 */
+    public void scanExistingNotifications(boolean forceReparse) {
         if (instance != this || !listenerConnected) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post(this::scanExistingNotifications);
+            mainHandler.post(() -> scanExistingNotifications(forceReparse));
             return;
         }
         try {
@@ -1110,8 +1201,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             int bestScore = Integer.MIN_VALUE;
             long bestPostTime = Long.MIN_VALUE;
             for (StatusBarNotification sbn : active) {
-                if (!isOfficialKeyNotification(sbn)) continue;
-                Notification n = sbn.getNotification();
+                if (!isActionableOfficialCandidate(sbn)) continue;
                 int score = notificationScore(sbn);
                 if (best == null || NotificationCandidatePolicy.shouldReplace(
                         score, sbn.getPostTime(), bestScore, bestPostTime)) {
@@ -1125,19 +1215,24 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                 long nowMono = SystemClock.elapsedRealtime();
                 lastSeenAtMs = nowMono;
                 String key = best.getKey() == null ? "" : best.getKey();
-                boolean unchangedRecent = key.equals(lastParsedCandidateKey)
+                boolean missingCurrentButtons = !hasCurrentControlIntent(PassiveKeyLogic.Action.UNLOCK)
+                        && !hasCurrentControlIntent(PassiveKeyLogic.Action.LOCK);
+                boolean unchangedRecent = !forceReparse
+                        && !missingCurrentButtons
+                        && key.equals(lastParsedCandidateKey)
                         && best.getPostTime() == lastParsedCandidatePostTime
                         && bestScore == lastParsedCandidateScore
                         && lastParsedAtMs > 0L && (nowMono - lastParsedAtMs) < 250L;
                 if (!unchangedRecent) {
-                    parseSelectedNotification(best, bestScore);
+                    parseSelectedNotification(best, bestScore, true);
                     DiagnosticLog.detail("Notification", "CANDIDATE_SELECTED",
                             "id=" + best.getId() + " score=" + bestScore + " post_ms=" + best.getPostTime());
                 }
             }
             if (!found) {
                 notificationEpoch.removeCurrent();
-                clearOfficialNotification();
+                clearPersistedPendingIntents();
+                clearOfficialNotification(true);
             }
             diagnosticCounters.increment(found ? "notification_rescan_found" : "notification_rescan_empty");
         } catch (Throwable t) {
@@ -1161,9 +1256,20 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
     /** 清除失效的官方状态，通知主服务停止等待旧按钮。 */
     private void clearOfficialNotification() {
+        clearOfficialNotification(true);
+    }
+
+    /**
+     * 清除失效的官方状态。官方通知被移除或监听断开时，同步丢弃已死亡进程留下的历史缓存按钮，
+     * 避免官方 App 重开后仍误用旧广播 PendingIntent 或误判按钮状态。
+     */
+    private void clearOfficialNotification(boolean clearHistoricalFallback) {
         if (instance != this) return;
         notificationEpoch.cancelPending();
-        boolean changed = geelyNotificationPresent || geelyBleConnected || hasControlPendingIntents();
+        boolean hadFallback = lastKnownUnlockPi != null || lastKnownLockPi != null
+                || lastKnownUnlockView != null || lastKnownLockView != null;
+        boolean changed = geelyNotificationPresent || geelyBleConnected || hasControlPendingIntents()
+                || (clearHistoricalFallback && hadFallback);
         geelyNotificationPresent = false;
         geelyBleConnected = false;
         activeOfficialPackage = "";
@@ -1183,6 +1289,14 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         cachedUnlockCapturedAtMs = 0L;
         cachedLockCapturedAtMs = 0L;
         cachedContentPi = null;
+        if (clearHistoricalFallback) {
+            lastKnownUnlockPi = null;
+            lastKnownLockPi = null;
+            lastKnownUnlockView = null;
+            lastKnownLockView = null;
+            lastKnownUnlockCapturedAtMs = 0L;
+            lastKnownLockCapturedAtMs = 0L;
+        }
         lastButtonCaptureDiag = lastKnownUnlockPi != null || lastKnownUnlockView != null
                 ? "当前通知未就绪（缓存官方按钮可用）" : "官方钥匙通知未就绪";
         lastParseDiagnostic = "CLEARED";
@@ -1191,9 +1305,11 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     /** 标记通知版本并将整份快照串行提交，旧的后台解析不能复活已移除按钮。 */
-    private void parseGeelyNotification(final StatusBarNotification sbn) {
+    private void parseGeelyNotification(final StatusBarNotification sbn, boolean fromActiveScan) {
         if (instance != this || !listenerConnected) return;
-        long token = notificationEpoch.begin(sbn.getKey(), sbn.getPostTime());
+        long token = fromActiveScan
+                ? notificationEpoch.beginFromActiveScan(sbn.getKey(), sbn.getPostTime())
+                : notificationEpoch.begin(sbn.getKey(), sbn.getPostTime());
         if (token < 0L) {
             diagnosticCounters.increment("notification_old_post_ignored");
             return;
@@ -1247,22 +1363,42 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             }
         }
 
-        final RemoteViews rv = notif.bigContentView != null ? notif.bigContentView : notif.contentView;
-        if (rv == null && notif.actions == null) {
+        List<RemoteViews> remoteViews = collectDistinctRemoteViews(notif);
+        if (remoteViews.isEmpty() && (notif.actions == null || notif.actions.length == 0)) {
             diagnosticCounters.increment("notification_no_remoteviews");
             DiagnosticLog.event("Notification", "NO_REMOTEVIEWS", "post_ms=" + sbn.getPostTime());
-            clearOfficialNotification();
+            clearOfficialNotification(true);
             return;
         }
 
-        // 标准 Action 与 RemoteViews 可能同时存在；两路合并，避免只解析自定义视图时漏掉系统按钮。
-        inflateAndExtractFromRemoteViews(rv, sbn.getPackageName(), notif.actions);
+        // 标准 Action 与多路 RemoteViews（bigContentView/contentView/headsUpContentView）合并解析，
+        // 防止部分官方版本只把按钮放在 contentView 或 bigContentView 其中之一时被短路漏掉。
+        inflateAndExtractFromRemoteViews(remoteViews, sbn.getPackageName(), notif.actions);
     }
 
-    private Context getOrCreateOfficialContext(String officialPkg) {
+    /** 收集非空且互不相同的 RemoteViews，优先展开视图，其次标准视图与悬浮视图。 */
+    @SuppressWarnings("deprecation")
+    private static List<RemoteViews> collectDistinctRemoteViews(Notification notif) {
+        List<RemoteViews> views = new ArrayList<>(3);
+        if (notif == null) return views;
+        if (notif.bigContentView != null) views.add(notif.bigContentView);
+        if (notif.contentView != null && !views.contains(notif.contentView)) {
+            views.add(notif.contentView);
+        }
+        if (notif.headsUpContentView != null && !views.contains(notif.headsUpContentView)) {
+            views.add(notif.headsUpContentView);
+        }
+        return views;
+    }
+
+    private Context getOrCreateOfficialContext(String officialPkg, boolean forceRefresh) {
         String pkg = officialPkg == null || officialPkg.isEmpty()
                 ? OfficialBrandPolicy.PKG_CONSUMER : officialPkg;
+        boolean versionChanged = invalidateIfPackageVersionChanged(this, pkg);
         synchronized (pkgContextCache) {
+            if (forceRefresh || versionChanged) {
+                pkgContextCache.remove(pkg);
+            }
             Context cached = pkgContextCache.get(pkg);
             if (cached != null) return cached;
             try {
@@ -1275,14 +1411,109 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
+    /** 按官方上下文展开 RemoteViews；首次失败或强制刷新时重新获取包上下文并兜底回退宿主上下文。 */
+    private View applyRemoteViewsSafely(RemoteViews rv, String pkg, boolean forceRefresh) {
+        if (forceRefresh) {
+            Context refreshed = getOrCreateOfficialContext(pkg, true);
+            if (refreshed != this) {
+                try {
+                    return rv.apply(refreshed, new FrameLayout(refreshed));
+                } catch (Throwable ignored) {
+                }
+            }
+            return rv.apply(this, new FrameLayout(this));
+        }
+        Context inflateCtx = getOrCreateOfficialContext(pkg, false);
+        try {
+            return rv.apply(inflateCtx, new FrameLayout(inflateCtx));
+        } catch (Throwable t1) {
+            Context refreshed = getOrCreateOfficialContext(pkg, true);
+            if (refreshed != inflateCtx && refreshed != this) {
+                try {
+                    return rv.apply(refreshed, new FrameLayout(refreshed));
+                } catch (Throwable ignored) {
+                }
+            }
+            return rv.apply(this, new FrameLayout(this));
+        }
+    }
+
+    /** 解析单个候选按钮控件及其安全父容器中的 PendingIntent 与可点击 View。 */
+    private static final class ResolvedButton {
+        final View view;
+        final PendingIntent pendingIntent;
+
+        ResolvedButton(View view, PendingIntent pendingIntent) {
+            this.view = view;
+            this.pendingIntent = pendingIntent;
+        }
+
+        boolean ready() {
+            return pendingIntent != null || view != null;
+        }
+    }
+
+    /** 检查祖先容器内是否包含另一角色按钮，防止向上查找父容器时误绑整行共同父布局。 */
+    private boolean containsOppositeRoleButton(View container, NotificationTextParser.ButtonRole targetRole,
+                                               OfficialNotifIds ids) {
+        if (container == null) return false;
+        int oppositeTvId = targetRole == NotificationTextParser.ButtonRole.UNLOCK ? ids.tvLock : ids.tvUnlock;
+        int oppositeBtnId = targetRole == NotificationTextParser.ButtonRole.UNLOCK ? ids.btnLock : ids.btnUnlock;
+        if (oppositeTvId != 0 && container.findViewById(oppositeTvId) != null) return true;
+        if (oppositeBtnId != 0 && container.findViewById(oppositeBtnId) != null) return true;
+        NotificationTextParser.ButtonRole oppositeRole = targetRole == NotificationTextParser.ButtonRole.UNLOCK
+                ? NotificationTextParser.ButtonRole.LOCK : NotificationTextParser.ButtonRole.UNLOCK;
+        return subtreeContainsRoleText(container, oppositeRole);
+    }
+
+    private static boolean subtreeContainsRoleText(View view, NotificationTextParser.ButtonRole role) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return false;
+        if (view instanceof TextView) {
+            CharSequence cs = ((TextView) view).getText();
+            if (cs != null && NotificationTextParser.classifyButtonText(cs.toString()) == role) return true;
+        }
+        CharSequence desc = view.getContentDescription();
+        if (desc != null && NotificationTextParser.classifyButtonText(desc.toString()) == role) return true;
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (subtreeContainsRoleText(vg.getChildAt(i), role)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** 从单个按钮节点（或其专属外层可点击包装容器）提取真实可触发对象。 */
+    private ResolvedButton extractClickableFromCandidate(View candidate, View root,
+                                                         NotificationTextParser.ButtonRole role,
+                                                         OfficialNotifIds ids) {
+        if (!isVisibleInTree(candidate)) return null;
+        View cur = candidate;
+        for (int depth = 0; cur != null && depth < 4; depth++) {
+            PendingIntent pi = extractPendingIntentFromInflatedView(cur);
+            View clickable = (cur.hasOnClickListeners() || pi != null) ? cur : null;
+            if (pi != null || clickable != null) {
+                return new ResolvedButton(clickable, pi);
+            }
+            if (!(cur.getParent() instanceof View)) break;
+            View parent = (View) cur.getParent();
+            if (parent == root || (ids.layoutLockUnlock != 0 && parent.getId() == ids.layoutLockUnlock)
+                    || containsOppositeRoleButton(parent, role, ids)) {
+                break;
+            }
+            cur = parent;
+        }
+        return null;
+    }
+
     /**
-     * Inflates Geely Galaxy's RemoteViews (_aaa_ge_dk_notification_view = 0x7f0d0003) via public
+     * Inflates Geely Galaxy's RemoteViews (_aaa_ge_dk_notification_view = 0x7f0d0003 / 0x7f0d0004) via public
      * RemoteViews.apply(context, parent) and extracts:
-     * 1. Connection status (notif_tv_status_conn 0x7f0a10c8 / notif_layout_lock_unlock 0x7f0a10c6 vs notif_tv_status_disconn 0x7f0a10c9)
-     * 2. The inflated '解锁' (0x7f0a10cb) and '上锁' (0x7f0a10c7) button Views + their attached PendingIntents
+     * 1. Connection status (notif_tv_status_conn / notif_layout_lock_unlock vs notif_tv_status_disconn)
+     * 2. The inflated '解锁' and '上锁/闭锁' button Views + their attached PendingIntents
      * 仅采用本轮可见状态，状态改变时通知主服务，不在这里自动执行车控。
      */
-    private void inflateAndExtractFromRemoteViews(RemoteViews rv, String officialPkg,
+    private void inflateAndExtractFromRemoteViews(List<RemoteViews> remoteViews, String officialPkg,
                                                   Notification.Action[] standardActions) {
         String pkg = officialPkg == null ? "" : officialPkg;
         OfficialNotifIds ids = resolveOfficialViewIdsFor(this, pkg);
@@ -1295,62 +1526,127 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         View parsedUnlockView = null;
         View parsedLockView = null;
 
-        // Path 1: Official public RemoteViews.apply() inflation (Works on Android 14/15/16 without hidden API restrictions!)
-        if (rv != null) try {
-            Context inflateCtx = getOrCreateOfficialContext(pkg);
-            FrameLayout container = new FrameLayout(inflateCtx);
-            View root = null;
+        // Path 1: Official public RemoteViews.apply() inflation (Works on Android 14-17 without hidden API restrictions!)
+        for (int i = 0; i < remoteViews.size(); i++) {
+            RemoteViews rv = remoteViews.get(i);
+            if (rv == null) continue;
+            // 主 RemoteViews 已确认“未连接”，或“已连接且解闭锁按钮都已拿齐”时，不重复 inflate 第二个同构视图。
+            if (i > 0 && connVisible != null
+                    && (!Boolean.TRUE.equals(connVisible)
+                    || ((parsedUnlockPi != null || parsedUnlockView != null)
+                    && (parsedLockPi != null || parsedLockView != null)))) {
+                break;
+            }
             try {
-                root = rv.apply(inflateCtx, container);
-            } catch (Throwable t1) {
-                root = rv.apply(this, new FrameLayout(this));
+                View root = applyRemoteViewsSafely(rv, pkg, false);
+                if (root != null) {
+                    // 若使用缓存的旧包上下文展开出静态“已连接”视图但未挂上任何动作，强制刷新一次包上下文和ID再展开。
+                    boolean quickUnlockEmpty = parsedUnlockPi == null && parsedUnlockView == null;
+                    boolean quickLockEmpty = parsedLockPi == null && parsedLockView == null;
+                    if (quickUnlockEmpty && quickLockEmpty) {
+                        View testConn = root.findViewById(ids.tvStatusConn);
+                        View testLayout = root.findViewById(ids.layoutLockUnlock);
+                        Boolean[] hintConn = new Boolean[1];
+                        View[] hintBtns = new View[2];
+                        traverseInflatedTree(root, hintBtns, hintConn);
+                        boolean looksConnected = isVisibleInTree(testConn) || isVisibleInTree(testLayout)
+                                || Boolean.TRUE.equals(hintConn[0]);
+                        if (looksConnected) {
+                            PendingIntent probeUnlock = extractPendingIntentFromInflatedView(hintBtns[0]);
+                            PendingIntent probeLock = extractPendingIntentFromInflatedView(hintBtns[1]);
+                            if (probeUnlock == null && probeLock == null
+                                    && (hintBtns[0] == null || !hintBtns[0].hasOnClickListeners())
+                                    && (hintBtns[1] == null || !hintBtns[1].hasOnClickListeners())) {
+                                synchronized (NOTIF_IDS_BY_PKG) {
+                                    NOTIF_IDS_BY_PKG.remove(pkg);
+                                }
+                                ids = resolveOfficialViewIdsFor(this, pkg);
+                                View refreshedRoot = applyRemoteViewsSafely(rv, pkg, true);
+                                if (refreshedRoot != null) {
+                                    root = refreshedRoot;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (root != null) {
+                    View connView = root.findViewById(ids.tvStatusConn);
+                    View lockUnlockLayout = root.findViewById(ids.layoutLockUnlock);
+                    View disconnView = root.findViewById(ids.tvStatusDisconn);
+
+                    Boolean rvConn = null;
+                    if (isVisibleInTree(connView)) {
+                        rvConn = true;
+                    } else if (isVisibleInTree(lockUnlockLayout)) {
+                        rvConn = true;
+                    } else if (isVisibleInTree(disconnView)) {
+                        rvConn = false;
+                    }
+
+                    View[] discoveredByText = new View[2]; // [0]=unlock, [1]=lock
+                    Boolean[] connByText = new Boolean[1];
+                    traverseInflatedTree(root, discoveredByText, connByText);
+                    if (rvConn == null && connByText[0] != null) {
+                        rvConn = connByText[0];
+                    }
+                    if (connVisible == null || Boolean.TRUE.equals(rvConn)) {
+                        if (rvConn != null) connVisible = rvConn;
+                    }
+
+                    if (parsedUnlockPi == null || parsedUnlockView == null) {
+                        View idUnlock = root.findViewById(ids.tvUnlock);
+                        ResolvedButton resolvedUnlock = extractClickableFromCandidate(
+                                idUnlock, root, NotificationTextParser.ButtonRole.UNLOCK, ids);
+                        if ((resolvedUnlock == null || !resolvedUnlock.ready()) && ids.btnUnlock != 0) {
+                            resolvedUnlock = extractClickableFromCandidate(
+                                    root.findViewById(ids.btnUnlock), root,
+                                    NotificationTextParser.ButtonRole.UNLOCK, ids);
+                        }
+                        if (resolvedUnlock == null || !resolvedUnlock.ready()) {
+                            resolvedUnlock = extractClickableFromCandidate(
+                                    discoveredByText[0], root,
+                                    NotificationTextParser.ButtonRole.UNLOCK, ids);
+                        }
+                        if (resolvedUnlock != null) {
+                            if (parsedUnlockPi == null && resolvedUnlock.pendingIntent != null) {
+                                parsedUnlockPi = resolvedUnlock.pendingIntent;
+                            }
+                            if (parsedUnlockView == null && resolvedUnlock.view != null) {
+                                parsedUnlockView = resolvedUnlock.view;
+                            }
+                        }
+                    }
+
+                    if (parsedLockPi == null || parsedLockView == null) {
+                        View idLock = root.findViewById(ids.tvLock);
+                        ResolvedButton resolvedLock = extractClickableFromCandidate(
+                                idLock, root, NotificationTextParser.ButtonRole.LOCK, ids);
+                        if ((resolvedLock == null || !resolvedLock.ready()) && ids.btnLock != 0) {
+                            resolvedLock = extractClickableFromCandidate(
+                                    root.findViewById(ids.btnLock), root,
+                                    NotificationTextParser.ButtonRole.LOCK, ids);
+                        }
+                        if (resolvedLock == null || !resolvedLock.ready()) {
+                            resolvedLock = extractClickableFromCandidate(
+                                    discoveredByText[1], root,
+                                    NotificationTextParser.ButtonRole.LOCK, ids);
+                        }
+                        if (resolvedLock != null) {
+                            if (parsedLockPi == null && resolvedLock.pendingIntent != null) {
+                                parsedLockPi = resolvedLock.pendingIntent;
+                            }
+                            if (parsedLockView == null && resolvedLock.view != null) {
+                                parsedLockView = resolvedLock.view;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                parsePath = "PUBLIC_FAILED_" + t.getClass().getSimpleName();
+                diagnosticCounters.increment("notification_public_parse_error");
+                DiagnosticLog.bridgeError("Notification", "REMOTEVIEWS_PARSE_ERROR", t);
+                Log.w(TAG, "RemoteViews.apply inflation warning: " + t.getMessage());
             }
-
-            if (root != null) {
-                View connView = root.findViewById(ids.tvStatusConn);
-                View lockUnlockLayout = root.findViewById(ids.layoutLockUnlock);
-                View disconnView = root.findViewById(ids.tvStatusDisconn);
-
-                if (isVisibleInTree(connView)) {
-                    connVisible = true;
-                } else if (isVisibleInTree(lockUnlockLayout)) {
-                    connVisible = true;
-                } else if (isVisibleInTree(disconnView)) {
-                    connVisible = false;
-                }
-
-                View unlockView = root.findViewById(ids.tvUnlock);
-                if (unlockView == null && ids.btnUnlock != 0) unlockView = root.findViewById(ids.btnUnlock);
-                View lockView = root.findViewById(ids.tvLock);
-                if (lockView == null && ids.btnLock != 0) lockView = root.findViewById(ids.btnLock);
-
-                View[] discoveredByText = new View[2]; // [0]=unlock, [1]=lock
-                Boolean[] connByText = new Boolean[1];
-                traverseInflatedTree(root, discoveredByText, connByText);
-
-                if (unlockView == null) unlockView = discoveredByText[0];
-                if (lockView == null) lockView = discoveredByText[1];
-                if (connVisible == null && connByText[0] != null) {
-                    connVisible = connByText[0];
-                }
-
-                if (unlockView != null) {
-                    PendingIntent pi = extractPendingIntentFromInflatedView(unlockView);
-                    if (pi != null) parsedUnlockPi = pi;
-                    if (unlockView.hasOnClickListeners() || pi != null) parsedUnlockView = unlockView;
-                }
-
-                if (lockView != null) {
-                    PendingIntent pi = extractPendingIntentFromInflatedView(lockView);
-                    if (pi != null) parsedLockPi = pi;
-                    if (lockView.hasOnClickListeners() || pi != null) parsedLockView = lockView;
-                }
-            }
-        } catch (Throwable t) {
-            parsePath = "PUBLIC_FAILED_" + t.getClass().getSimpleName();
-            diagnosticCounters.increment("notification_public_parse_error");
-            DiagnosticLog.bridgeError("Notification", "REMOTEVIEWS_PARSE_ERROR", t);
-            Log.w(TAG, "RemoteViews.apply inflation warning: " + t.getMessage());
         }
 
         // Path 1b: 标准 Notification.Action（部分官方版本把解锁/上锁放在这里，contentView 只剩正文）
@@ -1373,42 +1669,54 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
 
         // Path 2: Also attempt mActions reflection as supplementary fallback for older Android versions
-        if (rv != null) try {
-            Field actionsField = RemoteViews.class.getDeclaredField("mActions");
-            actionsField.setAccessible(true);
-            ArrayList<?> actions = (ArrayList<?>) actionsField.get(rv);
-            if (actions != null) {
-                for (Object action : actions) {
-                    if (action == null) continue;
-                    String className = action.getClass().getName();
-                    int viewId = extractViewId(action);
+        for (RemoteViews rv : remoteViews) {
+            if (rv == null || (parsedUnlockPi != null && parsedLockPi != null && connVisible != null)) break;
+            try {
+                Field actionsField = RemoteViews.class.getDeclaredField("mActions");
+                actionsField.setAccessible(true);
+                ArrayList<?> actions = (ArrayList<?>) actionsField.get(rv);
+                if (actions != null) {
+                    for (Object action : actions) {
+                        if (action == null) continue;
+                        String className = action.getClass().getName();
+                        int viewId = extractViewId(action);
 
-                    if (viewId == ids.tvStatusConn || viewId == ids.layoutLockUnlock) {
-                        Integer vis = extractVisibilityValue(action);
-                        if (vis != null && connVisible == null) {
-                            connVisible = (vis == View.VISIBLE);
+                        if (viewId == ids.tvStatusConn || viewId == ids.layoutLockUnlock) {
+                            Integer vis = extractVisibilityValue(action);
+                            if (vis != null && connVisible == null) {
+                                connVisible = (vis == View.VISIBLE);
+                            }
+                        } else if (viewId == ids.tvStatusDisconn) {
+                            Integer vis = extractVisibilityValue(action);
+                            if (vis != null && vis == View.VISIBLE && connVisible == null) {
+                                connVisible = false;
+                            }
                         }
-                    } else if (viewId == ids.tvStatusDisconn) {
-                        Integer vis = extractVisibilityValue(action);
-                        if (vis != null && vis == View.VISIBLE && connVisible == null) {
-                            connVisible = false;
-                        }
-                    }
 
-                    boolean isLockId = viewId == ids.tvLock || (ids.btnLock != 0 && viewId == ids.btnLock);
-                    boolean isUnlockId = viewId == ids.tvUnlock || (ids.btnUnlock != 0 && viewId == ids.btnUnlock);
-                    if (isLockId || isUnlockId
-                            || className.contains("SetOnClickResponse") || className.contains("SetOnClickPendingIntent")) {
-                        PendingIntent pi = extractPendingIntentFromAction(action);
-                        if (pi != null) {
-                            if (isLockId && parsedLockPi == null) parsedLockPi = pi;
-                            else if (isUnlockId && parsedUnlockPi == null) parsedUnlockPi = pi;
+                        boolean isLockId = viewId == ids.tvLock || (ids.btnLock != 0 && viewId == ids.btnLock);
+                        boolean isUnlockId = viewId == ids.tvUnlock || (ids.btnUnlock != 0 && viewId == ids.btnUnlock);
+                        if (!isLockId && !isUnlockId && viewId > 0
+                                && (className.contains("SetOnClickResponse") || className.contains("SetOnClickPendingIntent"))) {
+                            String entryName = resolveViewEntryName(pkg, viewId);
+                            if ("notif_tv_unlock".equals(entryName) || "btn_unlock".equals(entryName)) {
+                                isUnlockId = true;
+                            } else if ("notif_tv_lock".equals(entryName) || "btn_lock".equals(entryName)) {
+                                isLockId = true;
+                            }
+                        }
+                        if (isLockId || isUnlockId
+                                || className.contains("SetOnClickResponse") || className.contains("SetOnClickPendingIntent")) {
+                            PendingIntent pi = extractPendingIntentFromAction(action);
+                            if (pi != null) {
+                                if (isLockId && parsedLockPi == null) parsedLockPi = pi;
+                                else if (isUnlockId && parsedUnlockPi == null) parsedUnlockPi = pi;
+                            }
                         }
                     }
                 }
+            } catch (Throwable ignored) {
+                diagnosticCounters.increment("notification_reflection_unavailable");
             }
-        } catch (Throwable ignored) {
-            diagnosticCounters.increment("notification_reflection_unavailable");
         }
 
         if (connVisible == null && textConnectionHint != null) {
@@ -1523,23 +1831,27 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     /** 遍历可见通知文案，隐藏布局不会覆盖连接或行车状态。 */
     private void traverseInflatedTree(View view, View[] discoveredButtons, Boolean[] connByText) {
         if (view == null || view.getVisibility() != View.VISIBLE) return;
+        String text = "";
         if (view instanceof TextView) {
             CharSequence cs = ((TextView) view).getText();
-            String text = (cs != null) ? cs.toString().trim() : "";
-            if (!text.isEmpty()) {
-                inspectTextForVehicleStatus(text);
-                NotificationTextParser.ButtonRole role = NotificationTextParser.classifyButtonText(text);
-                if (role == NotificationTextParser.ButtonRole.UNLOCK) {
-                    discoveredButtons[0] = view;
-                } else if (role == NotificationTextParser.ButtonRole.LOCK) {
-                    discoveredButtons[1] = view;
-                } else if (view.getVisibility() == View.VISIBLE) {
-                    Boolean parsedConn = NotificationTextParser.parseConnectionHint(text);
-                    if (Boolean.TRUE.equals(parsedConn)) {
-                        connByText[0] = true;
-                    } else if (Boolean.FALSE.equals(parsedConn) && connByText[0] == null) {
-                        connByText[0] = false;
-                    }
+            if (cs != null) text = cs.toString().trim();
+        }
+        if (text.isEmpty() && view.getContentDescription() != null) {
+            text = view.getContentDescription().toString().trim();
+        }
+        if (!text.isEmpty()) {
+            inspectTextForVehicleStatus(text);
+            NotificationTextParser.ButtonRole role = NotificationTextParser.classifyButtonText(text);
+            if (role == NotificationTextParser.ButtonRole.UNLOCK) {
+                if (discoveredButtons[0] == null) discoveredButtons[0] = view;
+            } else if (role == NotificationTextParser.ButtonRole.LOCK) {
+                if (discoveredButtons[1] == null) discoveredButtons[1] = view;
+            } else {
+                Boolean parsedConn = NotificationTextParser.parseConnectionHint(text);
+                if (Boolean.TRUE.equals(parsedConn)) {
+                    connByText[0] = true;
+                } else if (Boolean.FALSE.equals(parsedConn) && connByText[0] == null) {
+                    connByText[0] = false;
                 }
             }
         }
@@ -1638,6 +1950,17 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    /** 动态反查 RemoteViews 动作里的 viewId 资源名，防止官方热更新/覆盖安装后硬编码 ID 错位。 */
+    private String resolveViewEntryName(String pkg, int viewId) {
+        if (pkg == null || pkg.isEmpty() || viewId <= 0) return "";
+        try {
+            Context ctx = getOrCreateOfficialContext(pkg, false);
+            return ctx.getResources().getResourceEntryName(viewId);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private int extractViewId(Object action) {

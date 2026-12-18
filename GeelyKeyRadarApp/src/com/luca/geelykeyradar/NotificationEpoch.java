@@ -17,6 +17,18 @@ final class NotificationEpoch {
         return ++generation;
     }
 
+    /**
+     * 主动扫描系统当前活动通知时调用：若通知仍真实存在于通知栏且时间不早于已记录快照，
+     * 即使此前空档期触发过 removeCurrent 且时间戳恰好落在同一毫秒，也应允许恢复解析。
+     */
+    synchronized long beginFromActiveScan(String key, long postTime) {
+        if (latestKey.equals(key) && postTime < latestPostTime) return -1L;
+        latestKey = key;
+        latestPostTime = postTime;
+        removed = false;
+        return ++generation;
+    }
+
     /** 移除只针对同一条且不早于当前快照的通知，迟到的旧移除不影响新快照。 */
     synchronized long remove(String key, long postTime) {
         if (!latestKey.isEmpty() && (!latestKey.equals(key) || postTime < latestPostTime)) return -1L;

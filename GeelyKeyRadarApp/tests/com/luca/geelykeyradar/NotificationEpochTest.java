@@ -23,6 +23,13 @@ public final class NotificationEpochTest {
         check(!epoch.isCurrent(queued), "活动通知为空时必须撤销之前排队的解析");
         check(epoch.begin("key", 3_000L) == -1L, "清理状态不得丢掉移除记录并复活旧快照");
         check(epoch.begin("key", 4_000L) >= 0L, "真正的新通知仍可正常恢复");
+        epoch.remove("key", 4_000L);
+        check(epoch.begin("key", 4_000L) == -1L, "被动回调同毫秒旧快照不得复活");
+        long activeSameMs = epoch.beginFromActiveScan("key", 4_000L);
+        check(activeSameMs >= 0L && epoch.isCurrent(activeSameMs),
+                "官方重开同毫秒内出现在活动通知栏的真实通知应允许主动扫描恢复");
+        check(epoch.beginFromActiveScan("key", 3_999L) == -1L,
+                "主动扫描也不得接受严格更早的旧时间戳通知");
         System.out.println("NotificationEpochTest passed");
     }
 

@@ -24,4 +24,23 @@ final class NotificationCandidatePolicy {
         return candidateScore > bestScore
                 || (candidateScore == bestScore && candidatePostTime > bestPostTime);
     }
+
+    /** 过滤无任何自定义视图与动作的空壳通知或分组摘要，避免重启瞬间占位通知污染候选分数。 */
+    static boolean isActionableNotification(boolean groupSummary, boolean hasContentView,
+                                            boolean hasBigContentView, boolean hasHeadsUpView,
+                                            boolean hasActions) {
+        if (groupSummary && !hasContentView && !hasBigContentView && !hasHeadsUpView) {
+            return false;
+        }
+        return hasContentView || hasBigContentView || hasHeadsUpView || hasActions;
+    }
+
+    /** 通知缺失，或官方已连接/鉴权就绪但尚未捕获到任何当前按钮时，继续周期补扫。 */
+    static boolean shouldRescanForButtons(boolean listenerConnected, boolean notificationPresent,
+                                          boolean officialConnected, boolean gattAuthReady,
+                                          boolean hasCurrentButton) {
+        if (!listenerConnected) return false;
+        if (!notificationPresent) return true;
+        return (officialConnected || gattAuthReady) && !hasCurrentButton;
+    }
 }
