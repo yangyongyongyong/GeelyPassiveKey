@@ -43,7 +43,7 @@
 **② 调用银河 App 的蓝牙钥匙** ——
 
 - **蓝牙钥匙连接**：把扫到的车机广播注入银河官方 `MiuiService` / `DigitalKeyBgService`，官方钥匙 SDK 自己完成 V2 鉴权、自己连车。
-- **蓝牙钥匙解锁 / 上锁**：找到银河常驻通知栏里的「解锁 / 上锁」按钮，通过 PendingIntent 或无法提取 PI 时的 View 点击发送一次；统一等待官方就绪，不再叠加广播与多套重发队列。通知 token 不可用时，可在维护页显式启用官方 AppWidget 作为备用，但必须满足新鲜锁态门控。
+- **蓝牙钥匙解锁 / 上锁**：找到银河常驻通知栏里的「解锁 / 上锁」按钮，通过 PendingIntent 或无法提取 PI 时的 View 点击发送一次；统一等待官方就绪，不再叠加广播与多套重发队列。车锁状态与车控只使用官方通知栏（已移除官方小组件备用通道）。
 
 所以整条链路严格等效于：
 
@@ -92,7 +92,7 @@
 - ✅ 息屏靠近解锁
 - ✅ 离开上锁
 
-仅额外提供「解锁 / 上锁」两个手动测试按钮，方便确认银河通知车控链路。摇一摇、电源键三连、快捷磁贴、自建桌面组件、里程、胎压、哨兵、语音、充电门控等旧功能仍然删除；可选的小组件备用只是宿主官方银河 AppWidget，不创建自有组件。旧版实现和它们的逆向记录仍留在 `docs/` 里备查。
+仅额外提供「解锁 / 上锁」两个手动测试按钮，方便确认银河通知车控链路。摇一摇、电源键三连、快捷磁贴、自建桌面组件、里程、胎压、哨兵、语音、充电门控等旧功能仍然删除。旧版实现和它们的逆向记录仍留在 `docs/` 里备查。
 
 手动测试先在银河 App 连接蓝牙钥匙，再点击本应用的按钮；不受RSSI阈值、身份学习状态或两个自动动作分开关限制，但服务总开关、插线禁控和行驶保护仍生效。每次点击只发送一次，不连接后补发、不自动重试，连续操作间隔至少2秒。界面和日志区分“未发送 / 已交给银河 / 结果不确定”；已交付不是车锁执行回执。手动上锁后不会因为仍站在车旁而自动重新解锁，真实离开后恢复下一次自动靠近，也可直接再点手动解锁。
 
@@ -137,11 +137,8 @@
 │   ├── src/com/luca/geelykeyradar/
 │   │   ├── PassiveKeyService.java              # 前台服务：扫描、学习、RSSI、GATT、保活
 │   │   ├── PassiveKeyLogic.java                # 状态机：一次解锁、驻留上锁、断连不误锁
-│   │   ├── GeelyBridge.java                    # 调官方 MiuiService / 通知控制兜底
+│   │   ├── GeelyBridge.java                    # 调官方 MiuiService / DigitalKeyBgService 保活
 │   │   ├── KeyNotificationBridgeService.java   # 读官方通知、点解锁/上锁按钮
-│   │   ├── OfficialControlToken.java           # 官方 token 来源与显式/切换语义
-│   │   ├── WidgetTokenPolicy.java              # 通知优先、锁态门控与唯一路由
-│   │   ├── WidgetTokenBridge.java              # AppWidgetHost 宿主官方小组件 token
 │   │   ├── VehicleBeacon.java                  # 纯Java广播解析和公开身份字段
 │   │   ├── GeelyAdvertisement.java             # Android结构化ScanRecord包装
 │   │   ├── VehicleTargetSelector.java          # 单物理MAC、轮换确认和候选预算
@@ -233,6 +230,10 @@ APK 不入库（`.gitignore` 排除 `*.apk`），从 [Releases](https://github.c
 | [86](docs/86_v4_6_12_scan_watchdog_backoff.md) | **v4.6.12扫描退避**：修复离车10秒看门狗过频重启导致的亮屏6秒扫描空白 |
 | [87](docs/87_v4_6_13_dense_ble_early_wake.md) | **v4.6.13车多提速**：放宽被动01FE提前唤醒、ACL初期避让官方GATT与180s离车巡检 |
 | [88](docs/88_v4_6_14_dual_brand_and_multi_car_garage.md) | **v4.6.14双端多车**：兼容吉利汽车与银河双官方端、多车无感车库与车型选择 UI 重构 |
+| [90](docs/90_notification_restart_recovery_fix.md) | **通知重开与升级恢复修复**：清理死进程备用缓存、合并多视图与标准 Action、安装包指纹刷新上下文 |
+| [91](docs/91_phase0_phase1_refactor.md) | **Phase 0/1 架构重构**：原子通知快照 `OfficialKeySnapshot`、唯一安全门卫 `SafetyGuard` 与统一订单状态机 `ControlOrderRunner` |
+| [92](docs/92_phase2_phase3_controllers.md) | **Phase 2/3 架构重构**：`WifiPauseState`/`WifiPauseController`、`ServiceNotificationText` 与 `GattSessionState`/`GattSessionController` |
+| [93](docs/93_phase4_main_ui_split.md) | **Phase 4 界面拆分**：`MainUiFormatters` 纯文本格式化器与 `WifiSettingsCoordinator` 控制页 Wi-Fi 设置协调器 |
 | [82](docs/82_20261122_scan_health_and_geely_159_notification.md) | **2026-11-22日志修复**：扫描回调停滞看门狗、官方1.59/Android16按钮View优先、通知token年龄取快照最大值 |
 | [76](docs/76_v4_6_4_geelyauto_gatt_alias.md) | **v4.6.4星愿GATT修复**：真实GATT名GeelyAuto、唯一连接绑定与地址轮换 |
 | [75](docs/75_v4_6_3_starwish_and_update_chain.md) | **v4.6.3星愿兼容**：Geely_Auto发现/真实连接绑定、最高版本更新选择与发布默认值 |

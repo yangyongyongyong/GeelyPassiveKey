@@ -48,7 +48,6 @@ final class VehicleIdentityStore {
     private static final String KEY_WIFI_NEARBY_SSIDS = "wifi_nearby_pause_ssids";
     private static final String KEY_WIFI_NEARBY_BSSIDS = "wifi_nearby_pause_bssids";
     private static final String KEY_UNLOCK_ON_OFFICIAL_CONNECT = "unlock_on_official_connect";
-    private static final String KEY_SCAN_STABILITY_MODE = "scan_stability_mode";
     private static final String KEY_TRY_2M_PHY = "try_2m_phy";
     private static final String KEY_ONBOARDING_COMPLETED = "first_connect_onboarding_completed";
     private static final String KEY_ONBOARDING_DISMISSED = "first_connect_onboarding_dismissed";
@@ -503,15 +502,6 @@ final class VehicleIdentityStore {
     void setWifiNearbyBssids(Collection<String> bssids) {
         Set<String> normalized = WifiNearbyPresence.sanitizeBssids(bssids);
         prefs.edit().putStringSet(KEY_WIFI_NEARBY_BSSIDS, new LinkedHashSet<>(normalized)).apply();
-    }
-
-    /** 车多时使用 STICKY 匹配，默认关闭，仅用于 A/B。 */
-    boolean isScanStabilityModeEnabled() {
-        return prefs.getBoolean(KEY_SCAN_STABILITY_MODE, false);
-    }
-
-    void setScanStabilityModeEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SCAN_STABILITY_MODE, enabled).apply();
     }
 
     /** 连接后尝试 2M PHY，默认关闭，失败时控制器会保持 1M。 */

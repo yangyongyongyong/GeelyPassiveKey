@@ -6,10 +6,8 @@ import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
-import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -52,32 +50,6 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         UNKNOWN
     }
 
-    /** 当前通知按钮与历史缓存 token 的年龄快照，供发送前门控和日志使用。 */
-    static final class ControlTokenStatus {
-        final boolean currentAvailable;
-        final boolean fallbackAvailable;
-        final long currentAgeMs;
-        final long fallbackAgeMs;
-        final long notificationAgeMs;
-
-        ControlTokenStatus(boolean currentAvailable, boolean fallbackAvailable,
-                           long currentAgeMs, long fallbackAgeMs, long notificationAgeMs) {
-            this.currentAvailable = currentAvailable;
-            this.fallbackAvailable = fallbackAvailable;
-            this.currentAgeMs = currentAgeMs;
-            this.fallbackAgeMs = fallbackAgeMs;
-            this.notificationAgeMs = notificationAgeMs;
-        }
-
-        String diagnostic() {
-            return "notification_current=" + currentAvailable
-                    + " notification_current_age_ms=" + currentAgeMs
-                    + " notification_fallback=" + fallbackAvailable
-                    + " notification_fallback_age_ms=" + fallbackAgeMs
-                    + " notification_snapshot_age_ms=" + notificationAgeMs;
-        }
-    }
-
     private static final String TAG = "KeyNotifBridge";
     public static final String GEELY_PKG = OfficialBrandPolicy.PKG_GALAXY;
     public static final int GEELY_DK_NOTIFY_ID = 5;
@@ -118,38 +90,14 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
     private static final Map<String, OfficialNotifIds> NOTIF_IDS_BY_PKG = new HashMap<>();
     private static final Map<String, String> PACKAGE_FINGERPRINT_BY_PKG = new HashMap<>();
-    private static final Map<String, Boolean> PACKAGE_CONNECTED_MAP = new HashMap<>();
+    private static final Object SNAPSHOT_LOCK = new Object();
     private static volatile OfficialBrandPolicy.Brand activeFilterBrand = OfficialBrandPolicy.Brand.AUTO;
-    private static volatile String activeOfficialPackage = "";
+    private static volatile OfficialKeySnapshot currentSnapshot = OfficialKeySnapshot.EMPTY;
 
     private static volatile KeyNotificationBridgeService instance;
-    private static volatile boolean geelyBleConnected = false;
-    private static volatile boolean geelyNotificationPresent = false;
-    private static volatile PendingIntent cachedLockPi = null;
-    private static volatile PendingIntent cachedUnlockPi = null;
-    private static volatile PendingIntent cachedContentPi = null;
-    private static volatile View cachedLockView = null;
-    private static volatile View cachedUnlockView = null;
-    private static volatile PendingIntent lastKnownLockPi = null;
-    private static volatile PendingIntent lastKnownUnlockPi = null;
-    private static volatile View lastKnownLockView = null;
-    private static volatile View lastKnownUnlockView = null;
-    private static volatile long cachedLockCapturedAtMs = 0L;
-    private static volatile long cachedUnlockCapturedAtMs = 0L;
-    private static volatile long lastKnownLockCapturedAtMs = 0L;
-    private static volatile long lastKnownUnlockCapturedAtMs = 0L;
-    private static volatile boolean gattAuthReady = false;
     private static volatile Context controlContext = null;
-    private static volatile long lastUpdateTimestamp = 0L;
-    private static volatile String lastObservedParkStatus = "";
-    private static volatile long lastObservedParkStatusAtMs = 0L;
-    private static volatile String lastObservedLockHint = "";
-    private static volatile long lastObservedLockHintAtMs = 0L;
-    private static volatile String lastButtonCaptureDiag = "等待解析吉利银河通知栏...";
-    private static volatile Boolean textConnectionHint = null;
     private static volatile String lastControlDiagnostic = "transport=NONE result=NONE";
     private static volatile String lastControlTransport = "NONE";
-    private static volatile String lastParseDiagnostic = "NO_NOTIFICATION";
     private static final long MISSING_NOTIFICATION_RESCAN_MS = 1500L;
     private static final long FAST_RESCAN_INTERVAL_MS = 50L;
     public static final long FAST_RESCAN_WINDOW_MS = 15000L;
@@ -212,16 +160,27 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         return Math.max(0L, SystemClock.elapsedRealtime() - listenerDownSinceMs);
     }
 
+    /** 返回当前原子通知快照，供内部与同一进程调用方无锁读取一致视图。 */
+    static OfficialKeySnapshot currentSnapshot() {
+        return currentSnapshot;
+    }
+
     /** GATT观察到官方DK1.5鉴权完成时设置临时就绪，避免等待锁屏通知刷新。 */
     public static void markGattAuthReady(boolean ready) {
-        boolean changed = gattAuthReady != ready;
-        gattAuthReady = ready;
+        boolean changed;
+        synchronized (SNAPSHOT_LOCK) {
+            OfficialKeySnapshot prev = currentSnapshot;
+            changed = prev.gattAuthReady != ready;
+            if (changed) {
+                currentSnapshot = prev.withGattAuthReady(ready);
+            }
+        }
         if (changed) DiagnosticLog.event("Notification", ready ? "GATT_AUTH_READY" : "GATT_AUTH_CLEARED", "");
     }
 
     /** 返回是否已从官方GATT鉴权帧确认本次连接完成。 */
     public static boolean isGattAuthReady() {
-        return gattAuthReady;
+        return currentSnapshot.gattAuthReady;
     }
 
     /** 主服务发起官方连接后请求高频补扫，抢占NotificationListener回调延迟。 */
@@ -238,24 +197,24 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     public static String getLastObservedParkStatus() {
-        return lastObservedParkStatus;
+        return currentSnapshot.parkStatus;
     }
 
     public static long getLastObservedParkStatusAtMs() {
-        return lastObservedParkStatusAtMs;
+        return currentSnapshot.parkStatusAtMs;
     }
 
     public static String getLastObservedLockHint() {
-        return lastObservedLockHint;
+        return currentSnapshot.lockHint;
     }
 
     /** 锁态文字的最后观测时间，供 Widget 状态切换门控判断是否过期。 */
     public static long getLastObservedLockHintAtMs() {
-        return lastObservedLockHintAtMs;
+        return currentSnapshot.lockHintAtMs;
     }
 
     public static String getLastButtonCaptureDiag() {
-        return lastButtonCaptureDiag;
+        return currentSnapshot.buttonCaptureDiag;
     }
 
     /** 主服务在SEND_RESULT中加入实际发送通道和异常类别，与同一req_id对应。 */
@@ -277,29 +236,32 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     /** 分离通知到达、解析和就绪时间，listener活着不代表官方持续更新。 */
     public static String diagnosticSnapshot(long nowMs) {
         KeyNotificationBridgeService service = instance;
-        return "listener_connected=" + isListenerConnected() + " official_pkg=" + (activeOfficialPackage.isEmpty() ? "none" : activeOfficialPackage) + " notification_present=" + geelyNotificationPresent
-                + " official_connected=" + geelyBleConnected
+        OfficialKeySnapshot snap = currentSnapshot;
+        return "listener_connected=" + isListenerConnected()
+                + " official_pkg=" + (snap.officialPackage.isEmpty() ? "none" : snap.officialPackage)
+                + " notification_present=" + snap.notificationPresent
+                + " official_connected=" + snap.bleConnected
                 + " posted_callback_age_ms=" + (service == null || service.lastPostedAtMs == 0L ? -1L : nowMs - service.lastPostedAtMs)
                 + " notification_seen_age_ms=" + (service == null || service.lastSeenAtMs == 0L ? -1L : nowMs - service.lastSeenAtMs)
                 + " notification_parse_age_ms=" + (service == null || service.lastParsedAtMs == 0L ? -1L : nowMs - service.lastParsedAtMs)
-                + " notification_parse=" + lastParseDiagnostic
-                + " unlock_button=" + (cachedUnlockPi != null ? "PI" : cachedUnlockView != null ? "VIEW" : "NONE")
-                + " lock_button=" + (cachedLockPi != null ? "PI" : cachedLockView != null ? "VIEW" : "NONE")
-                + " unlock_view=" + viewAvailability(cachedUnlockView, lastKnownUnlockView)
-                + " lock_view=" + viewAvailability(cachedLockView, lastKnownLockView)
-                + " unlock_pi_kind=" + pendingIntentKind(cachedUnlockPi != null ? cachedUnlockPi : lastKnownUnlockPi)
-                + " lock_pi_kind=" + pendingIntentKind(cachedLockPi != null ? cachedLockPi : lastKnownLockPi)
-                + " cached_unlock=" + (lastKnownUnlockPi != null ? "PI" : lastKnownUnlockView != null ? "VIEW" : "NONE")
-                + " cached_lock=" + (lastKnownLockPi != null ? "PI" : lastKnownLockView != null ? "VIEW" : "NONE")
-                + " current_unlock_age_ms=" + tokenAge(nowMs, cachedUnlockCapturedAtMs)
-                + " current_lock_age_ms=" + tokenAge(nowMs, cachedLockCapturedAtMs)
-                + " fallback_unlock_age_ms=" + tokenAge(nowMs, lastKnownUnlockCapturedAtMs)
-                + " fallback_lock_age_ms=" + tokenAge(nowMs, lastKnownLockCapturedAtMs)
-                + " gatt_auth_ready=" + gattAuthReady
-                + " park=" + lastObservedParkStatus
-                + " park_age_ms=" + (lastObservedParkStatusAtMs == 0L ? -1L : nowMs - lastObservedParkStatusAtMs)
-                + " lock_hint=" + (lastObservedLockHint.isEmpty() ? "UNKNOWN" : lastObservedLockHint)
-                + " lock_hint_age_ms=" + (lastObservedLockHintAtMs == 0L ? -1L : nowMs - lastObservedLockHintAtMs)
+                + " notification_parse=" + snap.parseDiagnostic
+                + " unlock_button=" + snap.currentUnlock.buttonLabel()
+                + " lock_button=" + snap.currentLock.buttonLabel()
+                + " unlock_view=" + viewAvailability(snap.currentUnlock.viewRef, snap.fallbackUnlock.viewRef)
+                + " lock_view=" + viewAvailability(snap.currentLock.viewRef, snap.fallbackLock.viewRef)
+                + " unlock_pi_kind=" + pendingIntentKind(snap.currentUnlock.piRef != null ? snap.currentUnlock.piRef : snap.fallbackUnlock.piRef)
+                + " lock_pi_kind=" + pendingIntentKind(snap.currentLock.piRef != null ? snap.currentLock.piRef : snap.fallbackLock.piRef)
+                + " cached_unlock=" + snap.fallbackUnlock.buttonLabel()
+                + " cached_lock=" + snap.fallbackLock.buttonLabel()
+                + " current_unlock_age_ms=" + OfficialKeySnapshot.tokenAge(nowMs, snap.currentUnlock.capturedAtMs)
+                + " current_lock_age_ms=" + OfficialKeySnapshot.tokenAge(nowMs, snap.currentLock.capturedAtMs)
+                + " fallback_unlock_age_ms=" + OfficialKeySnapshot.tokenAge(nowMs, snap.fallbackUnlock.capturedAtMs)
+                + " fallback_lock_age_ms=" + OfficialKeySnapshot.tokenAge(nowMs, snap.fallbackLock.capturedAtMs)
+                + " gatt_auth_ready=" + snap.gattAuthReady
+                + " park=" + snap.parkStatus
+                + " park_age_ms=" + (snap.parkStatusAtMs == 0L ? -1L : nowMs - snap.parkStatusAtMs)
+                + " lock_hint=" + (snap.lockHint.isEmpty() ? "UNKNOWN" : snap.lockHint)
+                + " lock_hint_age_ms=" + (snap.lockHintAtMs == 0L ? -1L : nowMs - snap.lockHintAtMs)
                 + " " + lastRecoveryDiagnostic
                 + (service == null ? " epoch=unavailable" : " " + service.notificationEpoch.diagnosticSnapshot()
                 + " " + service.diagnosticCounters.snapshot(false));
@@ -467,11 +429,10 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     private static void rescanIfMissing(long nowMs) {
         KeyNotificationBridgeService service = instance;
         if (service == null) return;
-        boolean hasCurrentButton = hasCurrentControlIntent(PassiveKeyLogic.Action.UNLOCK)
-                || hasCurrentControlIntent(PassiveKeyLogic.Action.LOCK);
+        OfficialKeySnapshot snap = currentSnapshot;
         if (!NotificationCandidatePolicy.shouldRescanForButtons(
-                service.listenerConnected, geelyNotificationPresent,
-                geelyBleConnected, gattAuthReady, hasCurrentButton)) {
+                service.listenerConnected, snap.notificationPresent,
+                snap.bleConnected, snap.gattAuthReady, snap.hasAnyCurrentControlIntent())) {
             return;
         }
         if ((nowMs - lastMissingRescanAtMs) < MISSING_NOTIFICATION_RESCAN_MS) return;
@@ -480,7 +441,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     static String getActiveOfficialPackage() {
-        return activeOfficialPackage;
+        return currentSnapshot.officialPackage;
     }
 
     static OfficialBrandPolicy.Brand getActiveFilterBrand() {
@@ -493,8 +454,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         activeFilterBrand = next;
         if (changed) {
             DiagnosticLog.event("Notification", "FILTER_BRAND_SET", "brand=" + next);
-            if (!activeOfficialPackage.isEmpty()
-                    && !OfficialBrandPolicy.shouldAcceptNotification(next, activeOfficialPackage)) {
+            String activePkg = currentSnapshot.officialPackage;
+            if (!activePkg.isEmpty()
+                    && !OfficialBrandPolicy.shouldAcceptNotification(next, activePkg)) {
                 KeyNotificationBridgeService svc = instance;
                 if (svc != null) svc.clearOfficialNotification();
             }
@@ -620,61 +582,32 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     public static boolean isGeelyBleConnected() {
-        return geelyBleConnected;
+        return currentSnapshot.bleConnected;
     }
 
     public static boolean isGeelyNotificationPresent() {
-        return geelyNotificationPresent;
+        return currentSnapshot.notificationPresent;
     }
 
     public static boolean hasControlPendingIntents() {
-        return (cachedUnlockPi != null || cachedUnlockView != null)
-                && (cachedLockPi != null || cachedLockView != null);
+        return currentSnapshot.hasBothCurrentTokens();
     }
 
     /** 只要求当前动作对应的按钮可用，另一个按钮不可用不阻塞本次请求。 */
     static boolean hasControlIntent(PassiveKeyLogic.Action action) {
-        if (!gattAuthReady && (!geelyBleConnected || !geelyNotificationPresent)) return false;
-        if (action == PassiveKeyLogic.Action.UNLOCK) {
-            return cachedUnlockPi != null || cachedUnlockView != null
-                    || lastKnownUnlockPi != null || lastKnownUnlockView != null;
-        }
-        if (action == PassiveKeyLogic.Action.LOCK) {
-            return cachedLockPi != null || cachedLockView != null
-                    || lastKnownLockPi != null || lastKnownLockView != null;
-        }
-        return false;
+        return currentSnapshot.hasControlIntent(action);
     }
 
     /** 当前可见通知是否仍提供该动作按钮；历史缓存不能冒充当前按钮。 */
     static boolean hasCurrentControlIntent(PassiveKeyLogic.Action action) {
-        if (action == PassiveKeyLogic.Action.UNLOCK) {
-            return cachedUnlockCapturedAtMs > 0L
-                    && (cachedUnlockPi != null || cachedUnlockView != null);
-        }
-        if (action == PassiveKeyLogic.Action.LOCK) {
-            return cachedLockCapturedAtMs > 0L
-                    && (cachedLockPi != null || cachedLockView != null);
-        }
-        return false;
+        return currentSnapshot.hasCurrentControlIntent(action);
     }
 
     /** 返回当前按钮和历史备用 token 的年龄，不修改任何车控状态。 */
-    static ControlTokenStatus controlTokenStatus(PassiveKeyLogic.Action action,
-                                                  long nowMonoMs, long nowWallMs) {
-        boolean current = hasCurrentControlIntent(action);
-        boolean fallback = action == PassiveKeyLogic.Action.UNLOCK
-                ? lastKnownUnlockPi != null || lastKnownUnlockView != null
-                : lastKnownLockPi != null || lastKnownLockView != null;
-        long currentAt = action == PassiveKeyLogic.Action.UNLOCK
-                ? cachedUnlockCapturedAtMs : cachedLockCapturedAtMs;
-        long fallbackAt = action == PassiveKeyLogic.Action.UNLOCK
-                ? lastKnownUnlockCapturedAtMs : lastKnownLockCapturedAtMs;
+    static OfficialKeySnapshot.ControlTokenStatus controlTokenStatus(PassiveKeyLogic.Action action,
+                                                                      long nowMonoMs, long nowWallMs) {
         long notificationPost = instance == null ? -1L : instance.notificationEpoch.getLatestPostTime();
-        long notificationAge = notificationPost <= 0L || nowWallMs <= 0L
-                ? -1L : Math.max(0L, nowWallMs - notificationPost);
-        return new ControlTokenStatus(current, fallback,
-                tokenAge(nowMonoMs, currentAt), tokenAge(nowMonoMs, fallbackAt), notificationAge);
+        return currentSnapshot.controlTokenStatus(action, nowMonoMs, nowWallMs, notificationPost);
     }
 
     /** 发送前同步重读当前活动通知，尽可能取得当前按钮而不是长期复用历史 token。 */
@@ -692,23 +625,40 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                 && svc.fastRescanUntilMs > SystemClock.elapsedRealtime();
     }
 
-    /** 无NotificationListener实例时保留应用上下文用于禁控检查，不用于伪造按钮。 */
+    /** 无NotificationListener实例时保留应用上下文用于持久化备用 PendingIntent，不用于伪造按钮。 */
     public static void setControlContext(Context context) {
-        if (context != null) {
-            controlContext = context.getApplicationContext();
-            if (lastKnownUnlockPi == null) {
-                lastKnownUnlockPi = restorePendingIntent(KEY_UNLOCK_PI);
-                lastKnownUnlockCapturedAtMs = 0L;
+        if (context == null) return;
+        controlContext = context.getApplicationContext();
+        PendingIntent restoredUnlock = currentSnapshot.fallbackUnlock.piRef == null
+                ? restorePendingIntent(KEY_UNLOCK_PI) : null;
+        PendingIntent restoredLock = currentSnapshot.fallbackLock.piRef == null
+                ? restorePendingIntent(KEY_LOCK_PI) : null;
+        if (restoredUnlock == null && restoredLock == null) return;
+        synchronized (SNAPSHOT_LOCK) {
+            OfficialKeySnapshot prev = currentSnapshot;
+            OfficialKeySnapshot.ButtonToken fbUnlock = prev.fallbackUnlock;
+            if (fbUnlock.piRef == null && restoredUnlock != null) {
+                fbUnlock = new OfficialKeySnapshot.ButtonToken(
+                        fbUnlock.viewRef, restoredUnlock, 0L, pendingIntentKind(restoredUnlock));
             }
-            if (lastKnownLockPi == null) {
-                lastKnownLockPi = restorePendingIntent(KEY_LOCK_PI);
-                lastKnownLockCapturedAtMs = 0L;
+            OfficialKeySnapshot.ButtonToken fbLock = prev.fallbackLock;
+            if (fbLock.piRef == null && restoredLock != null) {
+                fbLock = new OfficialKeySnapshot.ButtonToken(
+                        fbLock.viewRef, restoredLock, 0L, pendingIntentKind(restoredLock));
             }
+            String diag = OfficialKeySnapshot.buildButtonCaptureDiag(
+                    prev.bleConnected, prev.currentUnlock, fbUnlock, prev.currentLock, fbLock);
+            currentSnapshot = new OfficialKeySnapshot(
+                    prev.listenerConnected, prev.notificationPresent, prev.officialPackage,
+                    prev.bleConnected, prev.gattAuthReady,
+                    prev.currentUnlock, prev.currentLock, fbUnlock, fbLock,
+                    prev.parkStatus, prev.parkStatusAtMs, prev.lockHint, prev.lockHintAtMs,
+                    diag, prev.parseDiagnostic, prev.lastUpdateTimestampMs);
         }
     }
 
     public static long getLastUpdateTimestamp() {
-        return lastUpdateTimestamp;
+        return currentSnapshot.lastUpdateTimestampMs;
     }
 
     /** 注册官方状态就绪回调；回调只负责唤醒主服务的唯一待发队列。 */
@@ -735,74 +685,63 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     /**
-     * 检查总开关、插线与行驶保护；手动测试只跳过对应自动动作分开关。
-     */
-    private static boolean isControlBlocked(boolean unlock, boolean manual) {
-        KeyNotificationBridgeService svc = instance;
-        Context context = svc != null ? svc : controlContext;
-        if (context == null || Looper.myLooper() != Looper.getMainLooper()) return true;
-        boolean notificationReady = svc != null && svc.listenerConnected
-                && geelyBleConnected && geelyNotificationPresent;
-        if (!notificationReady && !gattAuthReady) return true;
-        try {
-            VehicleIdentityStore store = new VehicleIdentityStore(context);
-            if (!store.isServiceEnabled()
-                    || (!manual && (unlock ? !store.isAutoUnlockEnabled() : !store.isAutoLockEnabled()))) {
-                return true;
-            }
-            if ("行驶中".equals(lastObservedParkStatus)
-                    && SystemClock.elapsedRealtime() - lastObservedParkStatusAtMs < 90000L) return true;
-            if (!store.isBlockWhenChargingEnabled()) {
-                return false;
-            }
-            Intent sticky = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (sticky == null) return true;
-            int plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-            return (plugged & (BatteryManager.BATTERY_PLUGGED_AC | BatteryManager.BATTERY_PLUGGED_USB)) != 0;
-        } catch (Throwable ignored) {
-            return true;
-        }
-    }
-
-    /**
      * 点击银河通知的“解锁”按钮（id=5, notif_tv_unlock=0x7f0a10cb）。
-     * 旧版在这里挂起并在连接后自动发送；现在只返回本次发送结果，等待与取消由主服务统一处理。
+     * 安全门卫统一由主服务 SafetyGuard 处理；这里只校验主线程与底层通知快照就绪。
      */
     public static ControlResult triggerUnlockViaNotification() {
-        if (isControlBlocked(true, false)) return controlResult(ControlResult.NOT_SENT, "NONE", "BLOCKED", null);
-        return triggerNotificationButton(true, "解锁");
+        return triggerAutoControlViaNotification(true, "解锁");
     }
 
     /**
      * 点击银河通知的“上锁”按钮（id=5, notif_tv_lock=0x7f0a10c7），不创建第二套待发队列。
      */
     public static ControlResult triggerLockViaNotification() {
-        if (isControlBlocked(false, false)) return controlResult(ControlResult.NOT_SENT, "NONE", "BLOCKED", null);
-        return triggerNotificationButton(false, "上锁");
+        return triggerAutoControlViaNotification(false, "上锁");
     }
 
-    /** 手动测试复用同一个通知按钮发送通道，保留禁控检查且不创建延迟或重发任务。 */
+    /** 校验主线程与当前快照就绪后，向官方通知栏分发自动解闭锁动作。 */
+    private static ControlResult triggerAutoControlViaNotification(boolean unlock, String actionLabel) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return controlResult(ControlResult.NOT_SENT, "NONE", "NOT_MAIN_THREAD", null);
+        }
+        OfficialKeySnapshot snap = currentSnapshot;
+        if (!snap.isReadyForDispatch()) {
+            return controlResult(ControlResult.NOT_SENT, "NONE", "BLOCKED", null);
+        }
+        return triggerNotificationButton(snap, unlock, actionLabel);
+    }
+
+    /** 手动测试复用同一个通知按钮发送通道，不创建延迟或重发任务。 */
     static ControlResult triggerManualControlViaNotification(PassiveKeyLogic.Action action) {
         if (action != PassiveKeyLogic.Action.UNLOCK && action != PassiveKeyLogic.Action.LOCK) {
             return controlResult(ControlResult.NOT_SENT, "NONE", "INVALID_MANUAL_ACTION", null);
         }
-        boolean unlock = action == PassiveKeyLogic.Action.UNLOCK;
-        if (isControlBlocked(unlock, true)) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return controlResult(ControlResult.NOT_SENT, "NONE", "NOT_MAIN_THREAD", null);
+        }
+        OfficialKeySnapshot snap = currentSnapshot;
+        if (!snap.isReadyForDispatch()) {
             return controlResult(ControlResult.NOT_SENT, "NONE", "MANUAL_BLOCKED", null);
         }
-        return triggerNotificationButton(unlock, unlock ? "手动解锁" : "手动上锁");
+        boolean unlock = action == PassiveKeyLogic.Action.UNLOCK;
+        return triggerNotificationButton(snap, unlock, unlock ? "手动解锁" : "手动上锁");
     }
 
     /**
      * 官方 1.59/Android 16 上优先点击当前 RemoteViews 按钮。
      * PendingIntent 仍可解析，但直接 send 可能只返回投递成功而官方不执行；View 点击保留官方原有响应链。
      */
-    private static ControlResult triggerNotificationButton(boolean unlock, String actionLabel) {
-        boolean currentReady = (unlock ? cachedUnlockCapturedAtMs : cachedLockCapturedAtMs) > 0L;
-        View currentView = currentReady ? (unlock ? cachedUnlockView : cachedLockView) : null;
-        PendingIntent currentPi = currentReady ? (unlock ? cachedUnlockPi : cachedLockPi) : null;
-        View cachedView = unlock ? lastKnownUnlockView : lastKnownLockView;
-        PendingIntent cachedPi = unlock ? lastKnownUnlockPi : lastKnownLockPi;
+    private static ControlResult triggerNotificationButton(OfficialKeySnapshot snap,
+                                                             boolean unlock, String actionLabel) {
+        OfficialKeySnapshot.ButtonToken currentToken = unlock ? snap.currentUnlock : snap.currentLock;
+        OfficialKeySnapshot.ButtonToken fallbackToken = unlock ? snap.fallbackUnlock : snap.fallbackLock;
+        View currentView = currentToken.isCurrentAvailable() && currentToken.viewRef instanceof View
+                ? (View) currentToken.viewRef : null;
+        PendingIntent currentPi = currentToken.isCurrentAvailable() && currentToken.piRef instanceof PendingIntent
+                ? (PendingIntent) currentToken.piRef : null;
+        View cachedView = fallbackToken.viewRef instanceof View ? (View) fallbackToken.viewRef : null;
+        PendingIntent cachedPi = fallbackToken.piRef instanceof PendingIntent
+                ? (PendingIntent) fallbackToken.piRef : null;
         NotificationTransportPolicy.Transport transport = NotificationTransportPolicy.select(
                 currentView != null, currentPi != null, cachedPi != null, cachedView != null);
         ControlResult result = fireNotificationTransport(transport, currentView, currentPi,
@@ -882,8 +821,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     }
 
     /** 只记录 token 类型和是否由官方创建，不读取或输出 Intent 正文。 */
-    private static String pendingIntentKind(PendingIntent pi) {
-        if (pi == null) return "none";
+    private static String pendingIntentKind(Object obj) {
+        if (!(obj instanceof PendingIntent)) return "none";
+        PendingIntent pi = (PendingIntent) obj;
         try {
             String kind = pi.isActivity() ? "activity" : pi.isBroadcast() ? "broadcast"
                     : pi.isService() ? "service" : "unknown";
@@ -894,7 +834,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
-    private static String viewAvailability(View current, View cached) {
+    /** 汇总当前与缓存通知 View 句柄状态，供诊断快照输出。 */
+    private static String viewAvailability(Object current, Object cached) {
         if (current != null) return "CURRENT";
         if (cached != null) return "CACHED";
         return "NONE";
@@ -967,18 +908,6 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         }
     }
 
-    public static boolean triggerContentIntentWakeup() {
-        PendingIntent pi = cachedContentPi;
-        if (pi != null) {
-            try {
-                pi.send();
-                return true;
-            } catch (Throwable ignored) {
-            }
-        }
-        return false;
-    }
-
     /** 新实例先清除上个监听实例的按钮，待系统正式绑定后重新捕获。 */
     @Override
     public void onCreate() {
@@ -1015,6 +944,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         super.onListenerConnected();
         if (instance != this) return;
         listenerConnected = true;
+        synchronized (SNAPSHOT_LOCK) {
+            currentSnapshot = currentSnapshot.withListenerConnected(true);
+        }
         listenerDownSinceMs = 0L;
         listenerRebindAttempts = 0;
         lastRebindRequestAtMs = 0L;
@@ -1041,6 +973,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         super.onListenerDisconnected();
         if (instance != this) return;
         listenerConnected = false;
+        synchronized (SNAPSHOT_LOCK) {
+            currentSnapshot = currentSnapshot.withListenerConnected(false);
+        }
         listenerDownSinceMs = SystemClock.elapsedRealtime();
         lastRecoveryDiagnostic = "listener_recovery=disconnected";
         DiagnosticLog.event("Notification", "LISTENER_DISCONNECTED", diagnosticSnapshot(SystemClock.elapsedRealtime()));
@@ -1082,9 +1017,10 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
     private int notificationScore(StatusBarNotification sbn) {
         Notification n = sbn == null ? null : sbn.getNotification();
+        String activePkg = currentSnapshot.officialPackage;
         return NotificationCandidatePolicy.score(
-                sbn != null && !activeOfficialPackage.isEmpty()
-                        && activeOfficialPackage.equals(sbn.getPackageName()),
+                sbn != null && !activePkg.isEmpty()
+                        && activePkg.equals(sbn.getPackageName()),
                 sbn != null && sbn.getId() == GEELY_DK_NOTIFY_ID,
                 hasAction(n, NotificationTextParser.ButtonRole.UNLOCK),
                 hasAction(n, NotificationTextParser.ButtonRole.LOCK),
@@ -1120,9 +1056,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
     /** 只有官方已连接且当前按钮已捕获才停止；单纯出现“未连接”通知不能结束补扫。 */
     private boolean fastRescanSatisfied() {
-        return geelyNotificationPresent && geelyBleConnected
-                && (cachedUnlockPi != null || cachedLockPi != null
-                || cachedUnlockView != null || cachedLockView != null);
+        OfficialKeySnapshot snap = currentSnapshot;
+        return snap.notificationPresent && snap.bleConnected && snap.hasAnyCurrentControlIntent();
     }
 
     /** 启动或续期高频补扫窗口；同一时间只保留一个Runnable。 */
@@ -1154,11 +1089,9 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         if (instance != this || !listenerConnected) return;
         if (isOfficialKeyNotification(sbn)) {
             String removedPkg = sbn.getPackageName();
-            synchronized (PACKAGE_CONNECTED_MAP) {
-                PACKAGE_CONNECTED_MAP.remove(removedPkg);
-            }
-            if (!activeOfficialPackage.isEmpty() && !activeOfficialPackage.equals(removedPkg)) {
-                if (!geelyBleConnected) {
+            OfficialKeySnapshot snap = currentSnapshot;
+            if (!snap.officialPackage.isEmpty() && !snap.officialPackage.equals(removedPkg)) {
+                if (!snap.bleConnected) {
                     mainHandler.post(this::scanExistingNotifications);
                 }
                 return;
@@ -1266,42 +1199,31 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
     private void clearOfficialNotification(boolean clearHistoricalFallback) {
         if (instance != this) return;
         notificationEpoch.cancelPending();
-        boolean hadFallback = lastKnownUnlockPi != null || lastKnownLockPi != null
-                || lastKnownUnlockView != null || lastKnownLockView != null;
-        boolean changed = geelyNotificationPresent || geelyBleConnected || hasControlPendingIntents()
-                || (clearHistoricalFallback && hadFallback);
-        geelyNotificationPresent = false;
-        geelyBleConnected = false;
-        activeOfficialPackage = "";
-        synchronized (PACKAGE_CONNECTED_MAP) {
-            PACKAGE_CONNECTED_MAP.clear();
-        }
-        textConnectionHint = null;
-        lastObservedLockHint = "";
-        lastObservedLockHintAtMs = 0L;
         lastParsedCandidateScore = Integer.MIN_VALUE;
         lastParsedCandidatePostTime = Long.MIN_VALUE;
         lastParsedCandidateKey = "";
-        cachedUnlockPi = null;
-        cachedLockPi = null;
-        cachedUnlockView = null;
-        cachedLockView = null;
-        cachedUnlockCapturedAtMs = 0L;
-        cachedLockCapturedAtMs = 0L;
-        cachedContentPi = null;
-        if (clearHistoricalFallback) {
-            lastKnownUnlockPi = null;
-            lastKnownLockPi = null;
-            lastKnownUnlockView = null;
-            lastKnownLockView = null;
-            lastKnownUnlockCapturedAtMs = 0L;
-            lastKnownLockCapturedAtMs = 0L;
+        boolean changed;
+        synchronized (SNAPSHOT_LOCK) {
+            OfficialKeySnapshot prev = currentSnapshot;
+            boolean hadFallback = prev.fallbackUnlock.isAvailable() || prev.fallbackLock.isAvailable();
+            changed = prev.notificationPresent || prev.bleConnected
+                    || prev.currentUnlock.isAvailable() || prev.currentLock.isAvailable()
+                    || (clearHistoricalFallback && hadFallback);
+            currentSnapshot = prev.cleared(listenerConnected, clearHistoricalFallback);
         }
-        lastButtonCaptureDiag = lastKnownUnlockPi != null || lastKnownUnlockView != null
-                ? "当前通知未就绪（缓存官方按钮可用）" : "官方钥匙通知未就绪";
-        lastParseDiagnostic = "CLEARED";
-        if (changed) DiagnosticLog.event("Notification", "STATE_CLEARED", diagnosticSnapshot(SystemClock.elapsedRealtime()));
-        if (changed) notifyStateListener();
+        if (changed) {
+            DiagnosticLog.event("Notification", "STATE_CLEARED", diagnosticSnapshot(SystemClock.elapsedRealtime()));
+            notifyStateListener();
+        }
+    }
+
+    /** 单轮通知解析期间暂存的文本提示，确保构建出完整新快照前不暴露半更新状态。 */
+    private static final class ParsedTextHints {
+        String parkStatus = null;
+        long parkStatusAtMs = 0L;
+        String lockHint = null;
+        long lockHintAtMs = 0L;
+        Boolean connectionHint = null;
     }
 
     /** 标记通知版本并将整份快照串行提交，旧的后台解析不能复活已移除按钮。 */
@@ -1341,13 +1263,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             return;
         }
 
-        geelyNotificationPresent = true;
-        lastParseDiagnostic = "PARSING";
-        lastUpdateTimestamp = SystemClock.elapsedRealtime();
-        textConnectionHint = null;
-        if (notif.contentIntent != null) {
-            cachedContentPi = notif.contentIntent;
-        }
+        long updateTimestampMs = SystemClock.elapsedRealtime();
+        ParsedTextHints hints = new ParsedTextHints();
 
         // Inspect standard notification extras for vehicle state keywords ("已驻车", "行驶中", "充电中", etc.)
         if (notif.extras != null) {
@@ -1358,7 +1275,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                     Notification.EXTRA_BIG_TEXT}) {
                 CharSequence cs = notif.extras.getCharSequence(key);
                 if (cs != null) {
-                    inspectTextForVehicleStatus(cs.toString());
+                    inspectTextForVehicleStatus(cs.toString(), hints);
                 }
             }
         }
@@ -1373,7 +1290,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
         // 标准 Action 与多路 RemoteViews（bigContentView/contentView/headsUpContentView）合并解析，
         // 防止部分官方版本只把按钮放在 contentView 或 bigContentView 其中之一时被短路漏掉。
-        inflateAndExtractFromRemoteViews(remoteViews, sbn.getPackageName(), notif.actions);
+        inflateAndExtractFromRemoteViews(remoteViews, sbn.getPackageName(), notif.actions, hints, updateTimestampMs);
     }
 
     /** 收集非空且互不相同的 RemoteViews，优先展开视图，其次标准视图与悬浮视图。 */
@@ -1514,10 +1431,10 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
      * 仅采用本轮可见状态，状态改变时通知主服务，不在这里自动执行车控。
      */
     private void inflateAndExtractFromRemoteViews(List<RemoteViews> remoteViews, String officialPkg,
-                                                  Notification.Action[] standardActions) {
+                                                  Notification.Action[] standardActions,
+                                                  ParsedTextHints hints, long updateTimestampMs) {
         String pkg = officialPkg == null ? "" : officialPkg;
         OfficialNotifIds ids = resolveOfficialViewIdsFor(this, pkg);
-        String previousDiag = lastButtonCaptureDiag;
         long parseStarted = SystemClock.elapsedRealtime();
         String parsePath = "PUBLIC";
         Boolean connVisible = null;
@@ -1548,7 +1465,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
                         View testLayout = root.findViewById(ids.layoutLockUnlock);
                         Boolean[] hintConn = new Boolean[1];
                         View[] hintBtns = new View[2];
-                        traverseInflatedTree(root, hintBtns, hintConn);
+                        traverseInflatedTree(root, hintBtns, hintConn, null);
                         boolean looksConnected = isVisibleInTree(testConn) || isVisibleInTree(testLayout)
                                 || Boolean.TRUE.equals(hintConn[0]);
                         if (looksConnected) {
@@ -1585,7 +1502,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
 
                     View[] discoveredByText = new View[2]; // [0]=unlock, [1]=lock
                     Boolean[] connByText = new Boolean[1];
-                    traverseInflatedTree(root, discoveredByText, connByText);
+                    traverseInflatedTree(root, discoveredByText, connByText, hints);
                     if (rvConn == null && connByText[0] != null) {
                         rvConn = connByText[0];
                     }
@@ -1719,8 +1636,8 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             }
         }
 
-        if (connVisible == null && textConnectionHint != null) {
-            connVisible = textConnectionHint;
+        if (connVisible == null && hints.connectionHint != null) {
+            connVisible = hints.connectionHint;
         }
         // 旧代 DigtalKeyService（吉利几何）仅在已连接态使用 layout_notification_bar 展示 btn_unlock/btn_lock，
         // 标题栏 tv_keyid 为静态 "[ Digtal Key ]" 时，以实际按钮就绪作为已连接态依据。
@@ -1730,87 +1647,77 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             connVisible = Boolean.TRUE;
         }
         boolean thisConnected = Boolean.TRUE.equals(connVisible);
-        synchronized (PACKAGE_CONNECTED_MAP) {
-            PACKAGE_CONNECTED_MAP.put(pkg, thisConnected);
-        }
-        if (geelyBleConnected && !thisConnected && !activeOfficialPackage.isEmpty()
-                && !activeOfficialPackage.equals(pkg)) {
-            // 双官方客户端并存时，另一家后台常驻的“未连接”通知不得覆盖当前已连接车主的通知状态。
-            return;
-        }
-
-        if (thisConnected || activeOfficialPackage.isEmpty() || activeOfficialPackage.equals(pkg)) {
-            activeOfficialPackage = pkg;
-        }
-
         boolean foundUnlockBtn = parsedUnlockPi != null || parsedUnlockView != null;
         boolean foundLockBtn = parsedLockPi != null || parsedLockView != null;
+
+        OfficialKeySnapshot nextSnapshot;
+        boolean changedDiag;
+        boolean connChanged;
+        long nowMs;
+        synchronized (SNAPSHOT_LOCK) {
+            OfficialKeySnapshot prevSnapshot = currentSnapshot;
+            if (prevSnapshot.bleConnected && !thisConnected && !prevSnapshot.officialPackage.isEmpty()
+                    && !prevSnapshot.officialPackage.equals(pkg)) {
+                // 双官方客户端并存时，另一家后台常驻的“未连接”通知不得覆盖当前已连接车主的通知状态。
+                return;
+            }
+            String nextPkg = (thisConnected || prevSnapshot.officialPackage.isEmpty()
+                    || prevSnapshot.officialPackage.equals(pkg))
+                    ? pkg : prevSnapshot.officialPackage;
+
+            OfficialKeySnapshot.ButtonToken nextFallbackUnlock = buildNextFallbackToken(
+                    parsedUnlockView, parsedUnlockPi, parseStarted, prevSnapshot.fallbackUnlock);
+            OfficialKeySnapshot.ButtonToken nextFallbackLock = buildNextFallbackToken(
+                    parsedLockView, parsedLockPi, parseStarted, prevSnapshot.fallbackLock);
+
+            // 未连接时银河通知里的按钮不可点；清掉本轮连接按钮，避免把指令提前发给尚未完成 V2 鉴权的车机。
+            OfficialKeySnapshot.ButtonToken nextCurrentUnlock = thisConnected && foundUnlockBtn
+                    ? new OfficialKeySnapshot.ButtonToken(
+                            parsedUnlockView, parsedUnlockPi, parseStarted, pendingIntentKind(parsedUnlockPi))
+                    : OfficialKeySnapshot.ButtonToken.NONE;
+            OfficialKeySnapshot.ButtonToken nextCurrentLock = thisConnected && foundLockBtn
+                    ? new OfficialKeySnapshot.ButtonToken(
+                            parsedLockView, parsedLockPi, parseStarted, pendingIntentKind(parsedLockPi))
+                    : OfficialKeySnapshot.ButtonToken.NONE;
+
+            String nextParkStatus = hints.parkStatus != null ? hints.parkStatus : prevSnapshot.parkStatus;
+            long nextParkStatusAtMs = hints.parkStatus != null ? hints.parkStatusAtMs : prevSnapshot.parkStatusAtMs;
+            String nextLockHint = hints.lockHint != null ? hints.lockHint : prevSnapshot.lockHint;
+            long nextLockHintAtMs = hints.lockHint != null ? hints.lockHintAtMs : prevSnapshot.lockHintAtMs;
+            String nextDiag = OfficialKeySnapshot.buildButtonCaptureDiag(
+                    thisConnected, nextCurrentUnlock, nextFallbackUnlock, nextCurrentLock, nextFallbackLock);
+            String nextParseDiag = parsePath + "_" + (connVisible == null ? "CONNECTION_UNKNOWN" : "OK");
+            nowMs = SystemClock.elapsedRealtime();
+
+            nextSnapshot = new OfficialKeySnapshot(
+                    listenerConnected, true, nextPkg, thisConnected, prevSnapshot.gattAuthReady,
+                    nextCurrentUnlock, nextCurrentLock, nextFallbackUnlock, nextFallbackLock,
+                    nextParkStatus, nextParkStatusAtMs, nextLockHint, nextLockHintAtMs,
+                    nextDiag, nextParseDiag, updateTimestampMs);
+            currentSnapshot = nextSnapshot;
+            changedDiag = !nextSnapshot.buttonCaptureDiag.equals(prevSnapshot.buttonCaptureDiag);
+            connChanged = prevSnapshot.bleConnected != nextSnapshot.bleConnected;
+        }
+
         if (parsedUnlockPi != null) {
-            cachedUnlockPi = parsedUnlockPi;
-            lastKnownUnlockPi = parsedUnlockPi;
             persistPendingIntent(KEY_UNLOCK_PI, parsedUnlockPi);
         }
-        if (parsedUnlockView != null) {
-            cachedUnlockView = parsedUnlockView;
-            lastKnownUnlockView = parsedUnlockView;
-        }
         if (parsedLockPi != null) {
-            cachedLockPi = parsedLockPi;
-            lastKnownLockPi = parsedLockPi;
             persistPendingIntent(KEY_LOCK_PI, parsedLockPi);
         }
-        if (parsedLockView != null) {
-            cachedLockView = parsedLockView;
-            lastKnownLockView = parsedLockView;
-        }
-
-        if (foundUnlockBtn) {
-            cachedUnlockCapturedAtMs = parseStarted;
-            lastKnownUnlockCapturedAtMs = parseStarted;
-        } else {
-            cachedUnlockCapturedAtMs = 0L;
-        }
-        if (foundLockBtn) {
-            cachedLockCapturedAtMs = parseStarted;
-            lastKnownLockCapturedAtMs = parseStarted;
-        } else {
-            cachedLockCapturedAtMs = 0L;
-        }
-
-        boolean prevConnected = geelyBleConnected;
-        geelyBleConnected = thisConnected;
-        // 未连接时银河通知里的按钮不可点；清掉上一轮连接留下的 PendingIntent，
-        // 让 triggerUnlock/triggerLock 走“先排队、连接后立刻点击”的路径，
-        // 避免把解锁指令提前发给尚未完成 V2 鉴权的车机。
-        if (!geelyBleConnected) {
-            cachedUnlockPi = null;
-            cachedLockPi = null;
-            cachedUnlockView = null;
-            cachedLockView = null;
-            cachedUnlockCapturedAtMs = 0L;
-            cachedLockCapturedAtMs = 0L;
-        } else if (foundUnlockBtn || foundLockBtn) {
+        if (thisConnected && (foundUnlockBtn || foundLockBtn)) {
             stopFastRescan("notification_control_ready");
         }
 
-        lastButtonCaptureDiag = String.format(
-                "通知栏状态=%s | 解锁按钮=%s | 上锁按钮=%s",
-                geelyBleConnected ? "已连接" : "未连接",
-                (cachedUnlockPi != null ? "PI已捕获" : (cachedUnlockView != null ? "View已就绪"
-                        : (lastKnownUnlockPi != null || lastKnownUnlockView != null ? "缓存可用" : "待连接捕获"))),
-                (cachedLockPi != null ? "PI已捕获" : (cachedLockView != null ? "View已就绪"
-                        : (lastKnownLockPi != null || lastKnownLockView != null ? "缓存可用" : "待连接捕获")))
-        );
-        lastParsedAtMs = SystemClock.elapsedRealtime();
-        lastParseDiagnostic = parsePath + "_" + (connVisible == null ? "CONNECTION_UNKNOWN" : "OK");
+        lastParsedAtMs = nowMs;
         diagnosticCounters.increment("notification_parsed");
-        if (!lastButtonCaptureDiag.equals(previousDiag) || lastParsedAtMs - lastNotificationLogAtMs >= 30000L) {
+        if (changedDiag || lastParsedAtMs - lastNotificationLogAtMs >= 30000L) {
             lastNotificationLogAtMs = lastParsedAtMs;
             DiagnosticLog.detail("Notification", "PARSED", "parse_ms=" + (lastParsedAtMs - parseStarted)
                     + " " + diagnosticSnapshot(lastParsedAtMs));
         }
-        if (!lastButtonCaptureDiag.equals(previousDiag) || prevConnected != geelyBleConnected) {
-            Log.i(TAG, "已解析银河通知栏: " + lastButtonCaptureDiag
+        if (changedDiag || connChanged) {
+            Log.i(TAG, "已解析银河通知栏: " + nextSnapshot.buttonCaptureDiag
                     + " (本次捕获: unlock=" + foundUnlockBtn + ", lock=" + foundLockBtn + ")");
             // 通知就绪立即唤醒唯一队列，不在通知服务中自行点击。
             notifyStateListener();
@@ -1828,8 +1735,22 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         return true;
     }
 
+    /** 合并更新历史备用按钮，保持已有引用直到新按钮覆盖。 */
+    private static OfficialKeySnapshot.ButtonToken buildNextFallbackToken(
+            View parsedView, PendingIntent parsedPi, long parseStarted,
+            OfficialKeySnapshot.ButtonToken prevFallback) {
+        if (parsedView == null && parsedPi == null) {
+            return prevFallback;
+        }
+        Object nextView = parsedView != null ? parsedView : prevFallback.viewRef;
+        Object nextPi = parsedPi != null ? parsedPi : prevFallback.piRef;
+        return new OfficialKeySnapshot.ButtonToken(
+                nextView, nextPi, parseStarted, pendingIntentKind(nextPi));
+    }
+
     /** 遍历可见通知文案，隐藏布局不会覆盖连接或行车状态。 */
-    private void traverseInflatedTree(View view, View[] discoveredButtons, Boolean[] connByText) {
+    private void traverseInflatedTree(View view, View[] discoveredButtons, Boolean[] connByText,
+                                      ParsedTextHints hints) {
         if (view == null || view.getVisibility() != View.VISIBLE) return;
         String text = "";
         if (view instanceof TextView) {
@@ -1840,7 +1761,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             text = view.getContentDescription().toString().trim();
         }
         if (!text.isEmpty()) {
-            inspectTextForVehicleStatus(text);
+            if (hints != null) inspectTextForVehicleStatus(text, hints);
             NotificationTextParser.ButtonRole role = NotificationTextParser.classifyButtonText(text);
             if (role == NotificationTextParser.ButtonRole.UNLOCK) {
                 if (discoveredButtons[0] == null) discoveredButtons[0] = view;
@@ -1859,7 +1780,7 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
             ViewGroup vg = (ViewGroup) view;
             int count = vg.getChildCount();
             for (int i = 0; i < count; i++) {
-                traverseInflatedTree(vg.getChildAt(i), discoveredButtons, connByText);
+                traverseInflatedTree(vg.getChildAt(i), discoveredButtons, connByText, hints);
             }
         }
     }
@@ -2020,47 +1941,25 @@ public class KeyNotificationBridgeService extends NotificationListenerService {
         return null;
     }
 
-    private void extractAndInspectTextFromAction(Object action) {
-        Class<?> cls = action.getClass();
-        while (cls != null && cls != Object.class) {
-            for (Field f : cls.getDeclaredFields()) {
-                try {
-                    f.setAccessible(true);
-                    Object val = f.get(action);
-                    if (val instanceof CharSequence) {
-                        inspectTextForVehicleStatus(val.toString());
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            cls = cls.getSuperclass();
-        }
-    }
-
-    /** 更新当前可见车辆状态，相同的行驶文案也刷新观测时间。 */
-    private void inspectTextForVehicleStatus(String text) {
-        if (text == null || text.isEmpty()) return;
+    /** 在单次解析上下文中提取行驶、锁态与连接提示文案，不提前修改全局快照。 */
+    private void inspectTextForVehicleStatus(String text, ParsedTextHints hints) {
+        if (text == null || text.isEmpty() || hints == null) return;
         String newPark = NotificationTextParser.parseParkStatus(text);
         if (newPark != null) {
-            lastObservedParkStatus = newPark;
-            lastObservedParkStatusAtMs = SystemClock.elapsedRealtime();
+            hints.parkStatus = newPark;
+            hints.parkStatusAtMs = SystemClock.elapsedRealtime();
         }
         String newLockHint = NotificationTextParser.parseLockHint(text);
         if (newLockHint != null) {
-            lastObservedLockHint = newLockHint;
-            lastObservedLockHintAtMs = SystemClock.elapsedRealtime();
+            hints.lockHint = newLockHint;
+            hints.lockHintAtMs = SystemClock.elapsedRealtime();
         }
         Boolean connHint = NotificationTextParser.parseConnectionHint(text);
         if (Boolean.FALSE.equals(connHint)) {
-            textConnectionHint = false;
+            hints.connectionHint = false;
         } else if (Boolean.TRUE.equals(connHint)) {
-            textConnectionHint = true;
+            hints.connectionHint = true;
         }
-    }
-
-    /** 未观测时间输出 -1，避免把恢复出来的未知年龄当成刚刚捕获。 */
-    private static long tokenAge(long nowMs, long capturedAtMs) {
-        return capturedAtMs <= 0L ? -1L : Math.max(0L, nowMs - capturedAtMs);
     }
 
 }

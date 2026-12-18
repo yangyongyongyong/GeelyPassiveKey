@@ -117,71 +117,29 @@ find "$DEX_DIR" -type f -delete 2>/dev/null || true
 find "$TEST_DIR" -type f -delete 2>/dev/null || true
 
 echo "[1/6] 纯逻辑单测"
+# 自动发现全部纯 Java 类（不含 import android. / androidx. 与显式 android 包调用），拆分新类时无需手改两处清单。
+PURE_JAVA_SRCS=()
+while IFS= read -r JAVA_FILE; do
+    if ! grep -Eq '^[[:space:]]*import[[:space:]]+(android|androidx)\.|\bandroid\.(app|bluetooth|content|net|os|provider|service|util|view|widget)\.' "$JAVA_FILE"; then
+        PURE_JAVA_SRCS+=("$JAVA_FILE")
+    fi
+done < <(find "$APP_DIR/src/com/luca/geelykeyradar" -maxdepth 1 -name '*.java' -type f | LC_ALL=C sort)
+
+TEST_JAVA_SRCS=()
+while IFS= read -r TEST_FILE; do
+    TEST_JAVA_SRCS+=("$TEST_FILE")
+done < <(find "$APP_DIR/tests/com/luca/geelykeyradar" -maxdepth 1 -name '*Test.java' -type f | LC_ALL=C sort)
+
+if [ "${#PURE_JAVA_SRCS[@]}" -eq 0 ] || [ "${#TEST_JAVA_SRCS[@]}" -eq 0 ]; then
+    echo "未发现纯 Java 源码或单测文件" >&2
+    exit 1
+fi
+
 javac -source 11 -target 11 -d "$TEST_DIR" \
-    "$APP_DIR/src/com/luca/geelykeyradar/PassiveKeyDefaults.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/PassiveKeyLogic.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/RssiFilter.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/RssiChartSeries.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/GattAuthFrameParser.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/AuthObserverPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/LiveActivityTrace.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/LiveActivity.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/PendingControl.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationEpoch.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/RotatingFileLog.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticText.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/CompatibilityAdDecoder.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticCounters.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticSnapshotWindow.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/DiagnosticLogStore.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/BackgroundHealthPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/OppoBackgroundPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/WatchdogPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/BroadcastPeriodProbe.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/DailyActivePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/CompanionAuxPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/UnlockTrace.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ProcessStateSummaryCodec.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/BackgroundRestrictionPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/BluetoothCapabilityPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/SignalCadenceTracker.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/RangingDisplayPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/RecentControlHistory.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleLearningState.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleBeacon.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleDiscoverySignature.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleParamCodec.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/OfficialBrandPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/PowerSavePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/WifiPausePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/WifiNearbyPresence.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/WifiSsidStatus.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/FirstConnectFlow.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationTextParser.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationCandidatePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleIdentity.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleProfile.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleGarage.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleTargetSelector.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleWakeGate.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ConnectedPeerSelector.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/VehicleScanPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ScanHealthPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ScanThrottleMonitor.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ScanFailurePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/InteractiveWakePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/OfficialReadyGate.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationRecoveryPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationKeepAliveGuide.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/UnlockRecoveryPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/NotificationTransportPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/LockDeliveryPolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/ThresholdSettingsForm.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/PermissionAudit.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/UpdatePolicy.java" \
-    "$APP_DIR/src/com/luca/geelykeyradar/LogUploadPolicy.java" \
-    "$APP_DIR/tests/com/luca/geelykeyradar/"*Test.java
-for TEST_CLASS in PassiveKeyLogicTest RssiPipelineTest RssiChartSeriesTest GattAuthFrameParserTest AuthObserverPolicyTest PendingControlTest NotificationEpochTest RotatingFileLogTest DiagnosticsTest BackgroundHealthPolicyTest OppoBackgroundPolicyTest WatchdogPolicyTest BroadcastPeriodProbeTest DailyActivePolicyTest CompanionAuxPolicyTest UnlockTraceTest ProcessStateSummaryCodecTest BackgroundRestrictionPolicyTest BluetoothCapabilityPolicyTest SignalCadenceTrackerTest RangingDisplayPolicyTest RecentControlHistoryTest CompatibilityAdDecoderTest VehicleLearningStateTest OfficialBrandPolicyTest NotificationTextParserTest NotificationCandidatePolicyTest NotificationKeepAliveGuideTest PowerSavePolicyTest WifiPausePolicyTest WifiSsidStatusTest WifiNearbyPresenceTest FirstConnectFlowTest VehicleIdentityTest VehicleGarageTest VehicleTargetSelectorTest VehicleWakeGateTest ConnectedPeerSelectorTest VehicleScanPolicyTest ScanHealthPolicyTest ScanThrottleMonitorTest ScanFailurePolicyTest InteractiveWakePolicyTest NotificationRecoveryPolicyTest UnlockRecoveryPolicyTest NotificationTransportPolicyTest OfficialReadyGateTest LockDeliveryPolicyTest ThresholdSettingsFormTest VehicleParamCodecTest PermissionAuditTest UpdatePolicyTest LiveActivityTest LogUploadPolicyTest; do
+    "${PURE_JAVA_SRCS[@]}" \
+    "${TEST_JAVA_SRCS[@]}"
+for TEST_FILE in "${TEST_JAVA_SRCS[@]}"; do
+    TEST_CLASS="$(basename "$TEST_FILE" .java)"
     java -ea -cp "$TEST_DIR" "com.luca.geelykeyradar.$TEST_CLASS"
 done
 

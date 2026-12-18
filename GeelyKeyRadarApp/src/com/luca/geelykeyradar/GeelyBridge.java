@@ -24,8 +24,7 @@ import java.util.Set;
  *
  * 只使用官方 App 已经导出的组件：
  * - MiuiService：把本应用扫到的 ScanResult 交给对应的官方钥匙 SDK；
- * - DigitalKeyBgService：保活绑定；
- * - 通知栏控制广播：作为通知按钮点击失败时的兜底。
+ * - DigitalKeyBgService：保活绑定。
  *
  * 不读取官方 App 私有数据，不依赖 adb/REA，也不写死 VIN/MAC。
  */
@@ -40,20 +39,6 @@ final class GeelyBridge {
     static final String ACTION_DK_START = OfficialBrandPolicy.ACTION_DK_START;
     static final String ACTION_MIUI_SERVICE = OfficialBrandPolicy.ACTION_MIUI_GALAXY;
     static final String ACTION_MIUI_CONSUMER = OfficialBrandPolicy.ACTION_MIUI_CONSUMER;
-    static final String ACTION_NOTIFICATION_CTRL = "com.snc.dk.rv.notification.ctrl";
-    static final String ACTION_REMOTE_VIEW_CLICK = "com.geely.cockpit.ble.RemoteViewClick";
-    static final String EXTRA_CMD = "com.extra.cmd";
-
-    static final int CTRL_QUERY = 0;
-    static final int CTRL_UNLOCK = 1;
-    static final int CTRL_LOCK = 2;
-
-    static int toDk15Cmd(int logicalCtrlType) {
-        if (logicalCtrlType == CTRL_UNLOCK) return 2;
-        if (logicalCtrlType == CTRL_LOCK) return 1;
-        return logicalCtrlType;
-    }
-
     private static final Map<String, ServiceConnection> miuiBindings = new LinkedHashMap<>();
     private static final Map<String, ServiceConnection> dkBindings = new LinkedHashMap<>();
     private static final Map<String, Long> lastForceRebindAtMs = new LinkedHashMap<>();
@@ -303,31 +288,6 @@ final class GeelyBridge {
         lastForceRebindAtMs.put(pkg, now);
         bindKeepAlivePackage(context, pkg, true);
         return true;
-    }
-
-    static void sendControlFallback(Context context, int controlType) {
-        if (context == null) return;
-        String activePkg = KeyNotificationBridgeService.getActiveOfficialPackage();
-        String pkg = OfficialBrandPolicy.isOfficialPackage(activePkg)
-                ? activePkg : OfficialTarget.resolveConfiguredPackage(context);
-        int dk15Cmd = toDk15Cmd(controlType);
-        try {
-            Intent intent = new Intent(ACTION_NOTIFICATION_CTRL);
-            intent.setPackage(pkg);
-            intent.putExtra(EXTRA_CMD, dk15Cmd);
-            context.sendBroadcast(intent);
-            Log.i(TAG, "已发送通知控制兜底广播 pkg=" + pkg + " logical=" + controlType + " dk15Cmd=" + dk15Cmd);
-        } catch (Throwable t) {
-            Log.w(TAG, "通知控制兜底广播失败: " + t.getMessage());
-        }
-        try {
-            Intent rvIntent = new Intent(ACTION_REMOTE_VIEW_CLICK);
-            rvIntent.setPackage(pkg);
-            rvIntent.putExtra(EXTRA_CMD, dk15Cmd);
-            rvIntent.putExtra("ctrlType", dk15Cmd);
-            context.sendBroadcast(rvIntent);
-        } catch (Throwable ignored) {
-        }
     }
 
     static List<BluetoothDevice> getConnectedGattDevices(Context context) {

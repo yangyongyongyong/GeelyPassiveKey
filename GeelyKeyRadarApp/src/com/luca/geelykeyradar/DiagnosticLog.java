@@ -19,6 +19,7 @@ import java.util.concurrent.Future;
 /** 主服务与通知/银河桥接共用的日志入口，观测失败不会中断车控。 */
 final class DiagnosticLog {
     private static volatile DiagnosticLogStore store;
+    private static volatile Context appContext;
     private static String environment = "environment=not_initialized";
     private static volatile String traceRun = "none";
     private static volatile String deviceUid = "unavailable";
@@ -45,15 +46,12 @@ final class DiagnosticLog {
                 salt = UUID.randomUUID().toString();
                 settings.edit().putString("local_salt", salt).apply();
             }
+            appContext = application;
             String session = UUID.randomUUID().toString().substring(0, 8);
             appVersion = AppBuildInfo.label(application);
             store = new DiagnosticLogStore(application.getFilesDir(), session, Process.myPid(), salt, appVersion);
             deviceUid = DeviceUid.get(application);
-            environment = "device_uid=" + deviceUid
-                    + " app=" + appVersion
-                    + " official_app=" + packageVersion(application, GeelyBridge.GEELY_PKG)
-                    + " android=" + Build.VERSION.RELEASE + " sdk=" + Build.VERSION.SDK_INT
-                    + " brand=" + Build.BRAND + " model=" + Build.MODEL;
+            environment = currentEnvironment();
             // 启动时先落下当天进程退出原因，服务随后BEGIN时即可在首页/日志中引用。
             recordProcessExitSummary(application);
             event("Lifecycle", "PROCESS_START", environment);
@@ -239,7 +237,7 @@ final class DiagnosticLog {
         DiagnosticLogStore current = store;
         if (current == null) throw new IllegalStateException("日志尚未初始化");
         event("User", "EXPORT_REQUEST", "");
-        return current.export(destination, "trace_run=" + traceRun + " " + environment + "\n" + snapshot,
+        return current.export(destination, "trace_run=" + traceRun + " " + currentEnvironment() + "\n" + snapshot,
                 System.currentTimeMillis(), SystemClock.elapsedRealtime(), extraTexts);
     }
 
@@ -247,7 +245,7 @@ final class DiagnosticLog {
     static Future<File> captureActionSnapshot(String action, String snapshot) {
         DiagnosticLogStore current = store;
         if (current == null) throw new IllegalStateException("日志尚未初始化");
-        return current.captureActionSnapshot(action, "trace_run=" + traceRun + " " + environment
+        return current.captureActionSnapshot(action, "trace_run=" + traceRun + " " + currentEnvironment()
                 + "\n" + snapshot, System.currentTimeMillis(), SystemClock.elapsedRealtime());
     }
 
@@ -262,8 +260,31 @@ final class DiagnosticLog {
         DiagnosticLogStore current = store;
         if (current == null) throw new IllegalStateException("日志尚未初始化");
         return current.exportActionSnapshots(destination,
-                "trace_run=" + traceRun + " " + environment + "\n" + snapshot,
+                "trace_run=" + traceRun + " " + currentEnvironment() + "\n" + snapshot,
                 System.currentTimeMillis(), SystemClock.elapsedRealtime());
+    }
+
+    /** 动态读取当前活跃或已安装的官方客户端版本，避免官方热升级后日志仍沿用进程启动时的旧版本。 */
+    private static String currentEnvironment() {
+        Context ctx = appContext;
+        String officialVer = "unavailable";
+        if (ctx != null) {
+            String pkg = KeyNotificationBridgeService.getActiveOfficialPackage();
+            if (!OfficialBrandPolicy.isOfficialPackage(pkg)) {
+                pkg = OfficialTarget.resolveConfiguredPackage(ctx);
+            }
+            officialVer = packageVersion(ctx, pkg);
+            if ("unavailable".equals(officialVer) && !GeelyBridge.GEELY_PKG.equals(pkg)) {
+                officialVer = packageVersion(ctx, GeelyBridge.GEELY_PKG);
+            }
+        }
+        String env = "device_uid=" + deviceUid
+                + " app=" + appVersion
+                + " official_app=" + officialVer
+                + " android=" + Build.VERSION.RELEASE + " sdk=" + Build.VERSION.SDK_INT
+                + " brand=" + Build.BRAND + " model=" + Build.MODEL;
+        environment = env;
+        return env;
     }
 
     /** 清空两组日志分段，保持本地脱敏盐和生命周期标记。 */
